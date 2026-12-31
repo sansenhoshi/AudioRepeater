@@ -2,13 +2,50 @@
 #include "ui/Appearance.h"
 
 #include <QAbstractButton>
+#include <QButtonGroup>
 #include <QCheckBox>
 #include <QListWidget>
+#include <QMenu>
 #include <QSlider>
+#include <QVariantAnimation>
 #include <functional>
+#include <initializer_list>
 #include <vector>
 
+class QLabel;
+
 namespace ui {
+class CapsuleSwitch final : public QWidget {
+public:
+    struct Choice {
+        int id;
+        QString label, icon;
+    };
+    CapsuleSwitch(const QString& name, std::initializer_list<Choice> choices, int selected, bool iconsOnly,
+                  QWidget* parent = nullptr);
+    QButtonGroup* group() { return &group_; }
+    int value() const { return group_.checkedId(); }
+
+protected:
+    void paintEvent(QPaintEvent*) override;
+
+private:
+    class Segment;
+    QRectF indicator() const;
+    QButtonGroup group_;
+    QVariantAnimation motion_;
+    qreal position_ = 0;
+    bool iconsOnly_;
+};
+
+class TrayMenu final : public QMenu {
+public:
+    explicit TrayMenu(QWidget* parent);
+
+protected:
+    void paintEvent(QPaintEvent*) override;
+};
+
 class Button : public QAbstractButton {
 public:
     enum Style { Tool, Close, Link, Primary, Secondary };
@@ -74,13 +111,15 @@ protected:
     bool hitButton(const QPoint& p) const override;
 
 private:
+    QWidget* volume_;
     Button* mute_;
     Button* retry_;
     VolumeSlider* slider_;
+    QLabel* percent_;
+    QRect nameRect_, statusRect_;
     QString status_;
     bool live_ = false, warning_ = false;
-    int level_ = 100;
+    int level_ = -1;
     void layoutControls();
-    int reserved() const;
 };
 } // namespace ui

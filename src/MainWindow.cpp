@@ -2,12 +2,14 @@
 
 #include <QApplication>
 #include <QCloseEvent>
+#include <QDialog>
 #include <QFrame>
 #include <QGraphicsOpacityEffect>
 #include <QLabel>
 #include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPushButton>
 #include <QScreen>
 #include <QScrollArea>
 #include <QScrollBar>
@@ -57,18 +59,23 @@ MainWindow::MainWindow(QString path, std::unique_ptr<ar::Router> router, bool tr
                    Qt::WindowMinimizeButtonHint);
     setMouseTracking(true);
     prefs_.load(path_);
-    ui::applyTheme(prefs_.appearance);
+    displayTheme_ = prefs_.appearance;
+    ui::applyTheme(displayTheme_);
     setup();
     if (tray) {
         setupTray();
     }
     updateTheme();
+    if (tray_) {
+        tray_->show();
+        QTimer::singleShot(1200, this, &MainWindow::checkTray);
+    }
     resize(QSize(680, 650).boundedTo(screen()->availableGeometry().size() - QSize(24, 24)));
     if (!prefs_.geometry.isEmpty() && restoreGeometry(prefs_.geometry)) {
         initialSize_ = false;
     }
     connect(QGuiApplication::styleHints(), &QStyleHints::colorSchemeChanged, this, [this] {
-        if (prefs_.appearance == ui::ThemeMode::System) {
+        if (displayTheme_ == ui::ThemeMode::System) {
             updateTheme();
         }
     });
@@ -135,7 +142,7 @@ void MainWindow::setup() {
     title->addWidget(separator);
     title->addSpacing(3);
     auto* minimizeBtn = new Button("最小化", "mini", "", Button::Tool);
-    auto* exitBtn = new Button("停止并退出", "dismiss", "", Button::Close);
+    auto* exitBtn = new Button("关闭", "dismiss", "", Button::Close);
     minimizeBtn->setObjectName("minimize");
     exitBtn->setObjectName("close");
     title->addWidget(minimizeBtn);
@@ -233,17 +240,17 @@ void MainWindow::setup() {
     source_->onChoose = [this](const ar::Id& id) { chooseSource(id); };
 }
 void MainWindow::setupTray() {
-    if (!QSystemTrayIcon::isSystemTrayAvailable()) {
-        return;
-    }
     tray_ = new QSystemTrayIcon(this);
     tray_->setToolTip("AudioRepeater");
-    auto* menu = new QMenu(this);
+    auto* menu = new ui::TrayMenu(this);
     auto* show = menu->addAction("显示主窗口", this, &MainWindow::restoreWindow);
+    show->setData("monitor");
     menu->setDefaultAction(show);
     trayToggle_ = menu->addAction("开始转发", this, &MainWindow::toggleSession);
+    trayToggle_->setData("play");
     menu->addSeparator();
-    menu->addAction("停止并退出", this, &QWidget::close);
+    trayExit_ = menu->addAction("退出软件", this, &QWidget::close);
+    trayExit_->setData("power");
     tray_->setContextMenu(menu);
     connect(tray_, &QSystemTrayIcon::activated, this, [this](auto why) {
         if (why == QSystemTrayIcon::Trigger || why == QSystemTrayIcon::DoubleClick) {
@@ -251,8 +258,23 @@ void MainWindow::setupTray() {
         }
     });
 }
+bool MainWindow::trayReady() const {
+    // isVisible() only means show() was requested. geometry() asks the shell.
+    return tray_ && tray_->isVisible() && tray_->geometry().isValid();
+}
+void MainWindow::checkTray() {
+    if (closing_ || !tray_ || trayReady() || !QSystemTrayIcon::isSystemTrayAvailable()) {
+        return;
+    }
+    // Force a fresh registration after a failed add or an Explorer restart.
+    tray_->hide();
+    tray_->show();
+    if (isHidden() && !trayReady()) {
+        showMinimized();
+    }
+}
 void MainWindow::updateTheme() {
-    ui::applyTheme(prefs_.appearance);
+    ui::applyTheme(displayTheme_);
     const auto& t = ui::theme();
     setWindowIcon(ui::appIcon());
     if (tray_) {
@@ -262,8 +284,9 @@ void MainWindow::updateTheme() {
     setStyleSheet(
         QString("QFrame#outputs { border:1px solid %1; border-radius:12px; }"
                 "QFrame#divider {background:%1;} QScrollArea#deviceScroll { background: transparent; }"
-                "QWidget#footer { background:%2; border-top:1px solid %1; }")
-            .arg(t.line.name(), t.soft.name()));
+                "QWidget#footer { background:%2; border-top:1px solid %1; }"
+                "QLabel#targetPercent { color:%3; }")
+            .arg(t.line.name(), t.soft.name(), t.sub.name()));
     for (auto* l : {notice_, count_, caption_}) {
         color(l, t.sub);
     }
@@ -481,7 +504,7 @@ void MainWindow::updateView() {
     } else {
         icon = "pulse";
         title = QString("正在转发到 %1 台设备").arg(streaming);
-        detail = QString(activeMode_ == ar::LatencyMode::Automatic ? "自动低延迟" : "稳定优先") +
+        detail = QString(activeMode_ == ar::LatencyMode::Automatic ? "自适应" : "稳定") +
                  " · 来源设备正常播放";
     }
     const auto action = want_ ? (!everConnected_ && !warn ? "取消启动" : "停止转发") : "开始转发";
@@ -502,8 +525,10 @@ void MainWindow::updateView() {
     if (tray_) {
         if (trayToggle_->text() != action) {
             trayToggle_->setText(action);
+            trayToggle_->setData(want_ ? "stop" : "play");
+            trayExit_->setText(want_ ? "停止并退出" : "退出软件");
         }
-        trayToggle_->setEnabled(toggle_->isEnabled());
+        trayToggle_->setEnabled(toggle_->isEnabled() && !exitPrompt_);
         const auto tip = "AudioRepeater · " + title;
         if (tip != tray_->toolTip()) {
             tray_->setToolTip(tip);
@@ -585,7 +610,7 @@ void MainWindow::apply() {
     engine_->apply(std::move(p));
 }
 void MainWindow::toggleSession() {
-    if (!toggle_->isEnabled()) {
+    if (!toggle_->isEnabled() || exitPrompt_) {
         return;
     }
     if (want_) {
@@ -613,28 +638,123 @@ void MainWindow::stop() {
     updateView();
 }
 void MainWindow::settings() {
-    if (ui::settingsDialog(this, prefs_, *engine_)) {
-        updateTheme();
+    auto preview = [this](ui::ThemeMode mode) {
+        if (displayTheme_ != mode) {
+            displayTheme_ = mode;
+            updateTheme();
+        }
+    };
+    if (ui::settingsDialog(this, prefs_, *engine_, preview)) {
         persist();
+    } else {
+        preview(prefs_.appearance);
     }
 }
 void MainWindow::minimize() {
-    if (tray_ && QSystemTrayIcon::isSystemTrayAvailable()) {
-        tray_->show();
+    if (trayReady()) {
         hide();
     } else {
+        // Keep a taskbar entry when Explorer did not accept our icon.
         showMinimized();
     }
 }
 void MainWindow::restoreWindow() {
-    showNormal();
-    raise();
-    activateWindow();
-    if (tray_) {
-        tray_->hide();
+    if (closing_) {
+        return;
     }
+    if (isHidden() || isMinimized()) {
+        showNormal();
+    }
+    auto* active = QApplication::activeModalWidget();
+    auto* target = active ? active : this;
+    target->raise();
+    target->activateWindow();
+}
+void MainWindow::confirmExit() {
+    if (!isVisible() || isMinimized() || exitPrompt_) {
+        restoreWindow();
+    }
+    if (exitPrompt_) {
+        return;
+    }
+    auto* dialog = new QDialog(this, Qt::Dialog | Qt::FramelessWindowHint);
+    exitPrompt_ = dialog;
+    if (tray_) {
+        trayToggle_->setEnabled(false);
+    }
+    dialog->setObjectName("exitConfirmation");
+    dialog->setWindowTitle("退出 AudioRepeater");
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setAttribute(Qt::WA_TranslucentBackground);
+    const auto& t = ui::theme();
+    auto* outer = new QVBoxLayout(dialog);
+    outer->setContentsMargins(0, 0, 0, 0);
+    auto* card = new QFrame;
+    card->setObjectName("exitCard");
+    outer->addWidget(card);
+    auto* layout = new QVBoxLayout(card);
+    layout->setContentsMargins(22, 14, 16, 20);
+    layout->setSpacing(10);
+    auto* title = new QHBoxLayout;
+    auto* icon = textLabel("", 14);
+    icon->setPixmap(iconPixmap("pulse", t.action, 22, devicePixelRatioF()));
+    title->addWidget(icon);
+    title->addWidget(textLabel("停止转发并退出？", 17, QFont::DemiBold), 1);
+    auto* dismiss = new Button("取消退出", "dismiss", "", Button::Close);
+    dismiss->setObjectName("dismissExit");
+    title->addWidget(dismiss);
+    layout->addLayout(title);
+    auto* description = textLabel("所有目标设备将停止接收转发的音频。若要继续转发，可以最小化窗口。", 14);
+    description->setWordWrap(true);
+    color(description, t.sub);
+    layout->addWidget(description);
+    layout->addSpacing(10);
+    auto* actions = new QHBoxLayout;
+    actions->setSpacing(10);
+    actions->addStretch();
+    auto* cancel = new QPushButton("取消");
+    cancel->setObjectName("cancelExit");
+    cancel->setDefault(true);
+    auto* confirm = new QPushButton("停止转发并退出");
+    confirm->setObjectName("confirmExit");
+    for (auto* button : {cancel, confirm}) {
+        button->setCursor(Qt::PointingHandCursor);
+        button->setFont(ui::font(14, QFont::DemiBold));
+        actions->addWidget(button);
+    }
+    layout->addLayout(actions);
+    dialog->setStyleSheet(
+        QString("QFrame#exitCard { background:%1; border:1px solid %2; border-radius:12px; }"
+                "QPushButton { color:%3; background:%1; border:1px solid %2; border-radius:8px;"
+                " min-width:48px; padding:0 15px; min-height:36px; }"
+                "QPushButton:hover { background:%4; } QPushButton:pressed { background:%2; }"
+                "QPushButton#confirmExit { background:%5; color:%6; border-color:%5; }"
+                "QPushButton#confirmExit:hover { background:%7; }"
+                "QPushButton:focus { border-color:%5; } QPushButton#confirmExit:focus { border-color:%3; }")
+            .arg(t.window.name(), t.line.name(), t.text.name(), t.hover.name(), t.action.name(),
+                 t.onAction.name(), t.active.name()));
+    dialog->setFixedWidth(std::min(384, screen()->availableGeometry().width() - 24));
+    connect(dismiss, &Button::clicked, dialog, &QDialog::reject);
+    connect(cancel, &QPushButton::clicked, dialog, &QDialog::reject);
+    connect(confirm, &QPushButton::clicked, dialog, &QDialog::accept);
+    connect(dialog, &QDialog::finished, this, [this](int result) {
+        exitPrompt_ = nullptr;
+        if (result == QDialog::Accepted) {
+            stop();
+            close();
+        } else if (tray_) {
+            trayToggle_->setEnabled(toggle_->isEnabled());
+        }
+    });
+    cancel->setFocus();
+    dialog->open();
 }
 void MainWindow::closeEvent(QCloseEvent* e) {
+    if (want_ && !qApp->isSavingSession()) {
+        e->ignore();
+        confirmExit();
+        return;
+    }
     closing_ = true;
     meter_.stop();
     saveTimer_.stop();
@@ -730,8 +850,12 @@ bool MainWindow::nativeEvent(const QByteArray& type, void* message, qintptr* res
         static const auto restoreMessage = RegisterWindowMessageW(L"AudioRepeater.Show.v2");
         if (restoreMessage && msg->message == restoreMessage) {
             QTimer::singleShot(0, this, &MainWindow::restoreWindow);
-            *result = 0;
+            *result = 1;
             return true;
+        }
+        static const auto taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+        if (tray_ && taskbarCreated && msg->message == taskbarCreated) {
+            QTimer::singleShot(1200, this, &MainWindow::checkTray);
         }
         if (msg->message == WM_POWERBROADCAST) {
             if (msg->wParam == PBT_APMSUSPEND) {

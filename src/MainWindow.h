@@ -9,6 +9,7 @@
 #include <memory>
 
 class QLabel;
+class QDialog;
 class QMenu;
 class QFrame;
 class QScrollArea;
@@ -34,6 +35,8 @@ protected:
 private:
     void setup();
     void setupTray();
+    bool trayReady() const;
+    void checkTray();
     void updateTheme();
     void persist();
     void rebuild();
@@ -45,12 +48,14 @@ private:
     void apply();
     void toggleSession();
     void stop();
+    void confirmExit();
     void minimize();
     void settings();
     Qt::Edges edgesAt(QPoint pos) const;
 
     QString path_;
     ui::Preferences prefs_;
+    ui::ThemeMode displayTheme_ = ui::ThemeMode::System;
     std::unique_ptr<ar::Router> engine_;
     ar::Snapshot view_;
     uint64_t generation_ = 0;
@@ -63,7 +68,8 @@ private:
     QWidget *rowBody_{}, *footer_{};
     QScrollArea* scroll_{};
     ui::Button *toggle_{}, *refresh_{};
+    QDialog* exitPrompt_{};
     std::map<ar::Id, ui::OutputRow*> rows_;
     QSystemTrayIcon* tray_{};
-    QAction* trayToggle_{};
+    QAction *trayToggle_{}, *trayExit_{};
 };

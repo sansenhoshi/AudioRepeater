@@ -6,8 +6,8 @@ No restriction on replacing these libraries with compatible versions or
 debugging such replacements is imposed by this package.
 
 The matching upstream source archives for the LGPL libraries are provided
-separately with this release in AudioRepeater_2.0.1_dependency-sources.zip.
-https://github.com/sansenhoshi/AudioRepeater/releases/tag/v2.0.1
+in the v2.0.2 release as AudioRepeater_2.0.2_dependency-sources.zip.
+https://github.com/sansenhoshi/AudioRepeater/releases/tag/v2.0.2
 Additional notices are in THIRD-PARTY-NOTICES.txt.
 
 Qt 6.11.1 / Qt Base, Qt SVG and Qt Translations

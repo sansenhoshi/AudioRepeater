@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(AudioRepeater VERSION 2.0.1 LANGUAGES CXX)
+project(AudioRepeater VERSION 2.0.2 LANGUAGES CXX)
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "AudioRepeater requires Windows x64 and MSVC.")
 endif()

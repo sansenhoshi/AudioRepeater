@@ -2,10 +2,12 @@
 
 ## 下载后检查
 
-从 [GitHub Releases](https://github.com/sansenhoshi/AudioRepeater/releases) 下载 `AudioRepeater_2.0.1_windows-x64.zip` 和同名 `.sha256` 文件，在下载目录打开 PowerShell。
+使用软件只需下载 Windows x64 便携包。发布页另有两个独立附件，`AudioRepeater_2.0.2_AV-Sync-Timer.html` 可以直接在 Chrome 或 Edge 中打开，`AudioRepeater_2.0.2_dependency-sources.zip` 提供 Qt 与 FFmpeg 源码。三个文件都有同名的 `.sha256` 校验文件。
+
+从 [GitHub Releases](https://github.com/sansenhoshi/AudioRepeater/releases) 下载 `AudioRepeater_2.0.2_windows-x64.zip` 和同名 `.sha256` 文件，在下载目录打开 PowerShell。
 
 ```powershell
-$file = 'AudioRepeater_2.0.1_windows-x64.zip'
+$file = 'AudioRepeater_2.0.2_windows-x64.zip'
 $expected = ((Get-Content -LiteralPath "$file.sha256" -Raw) -split '\s+')[0]
 if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $expected) {
     throw '校验失败，请重新从项目发布页下载。'
@@ -13,7 +15,7 @@ if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $expected) {
 Expand-Archive -LiteralPath $file -DestinationPath .\AudioRepeater
 ```
 
-打开解压后的版本目录，运行 `AudioRepeater.exe`。保留整个目录，包括 `qt.conf`、`plugins/platforms/qwindows.dll` 和 DLL 文件。2.0.1 主程序未签名，Windows 可能显示未知发布者。SHA-256 能核对下载内容和发布页是否一致，不能代替发布者身份认证。
+打开解压后的版本目录，运行 `AudioRepeater.exe`。保留整个目录，包括 `qt.conf`、`plugins/platforms/qwindows.dll` 和 DLL 文件。2.0.2 主程序未签名，Windows 可能显示未知发布者。SHA-256 能核对下载内容和发布页是否一致，不能代替发布者身份认证。
 
 ## 运行依赖
 

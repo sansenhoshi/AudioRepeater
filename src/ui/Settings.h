@@ -1,6 +1,7 @@
 #pragma once
 #include "ui/Appearance.h"
 #include <QByteArray>
+#include <functional>
 #include <map>
 
 namespace ui {
@@ -23,5 +24,6 @@ struct Preferences {
     ar::Plan plan(uint64_t generation, ar::LatencyMode active) const;
 };
 QString report(const ar::Snapshot& snapshot);
-bool settingsDialog(QWidget* owner, Preferences& preferences, ar::Router& router);
+bool settingsDialog(QWidget* owner, Preferences& preferences, ar::Router& router,
+                    const std::function<void(ThemeMode)>& previewTheme);
 } // namespace ui

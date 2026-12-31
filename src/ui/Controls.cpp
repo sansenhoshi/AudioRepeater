@@ -1,8 +1,12 @@
 #include "ui/Controls.h"
 
 #include <QApplication>
+#include <QHBoxLayout>
 #include <QKeyEvent>
+#include <QLabel>
 #include <QPainter>
+#include <QPainterPath>
+#include <QRadioButton>
 #include <QScreen>
 #include <QSignalBlocker>
 #include <QStyle>
@@ -18,6 +22,167 @@ bool keyboardFocus(const QWidget* widget) {
     return widget->hasFocus() && widget->window()->testAttribute(Qt::WA_KeyboardFocusChange);
 }
 } // namespace
+// Keep native radio semantics for focus, arrow keys and screen readers. The
+// track owns one moving indicator, even while switching direction mid-slide.
+class CapsuleSwitch::Segment final : public QRadioButton {
+public:
+    Segment(CapsuleSwitch* track, const Choice& choice)
+        : QRadioButton(choice.label, track), track_(track), icon_(choice.icon) {
+        setAccessibleName(choice.label);
+        setToolTip(choice.label);
+        setCursor(Qt::PointingHandCursor);
+        setAttribute(Qt::WA_Hover);
+        setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Expanding);
+    }
+
+protected:
+    bool hitButton(const QPoint& point) const override { return rect().contains(point); }
+    void paintEvent(QPaintEvent*) override {
+        const auto& t = theme();
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        const bool iconOnly = track_->iconsOnly_;
+        const int size = iconOnly ? 18 : 16;
+        const auto face = ui::font(14, QFont::DemiBold);
+        const int textWidth = iconOnly ? 0 : QFontMetrics(face).horizontalAdvance(text()) + 2;
+        const int x = (width() - size - (iconOnly ? 0 : textWidth + 6)) / 2;
+        const auto draw = [&](QColor color) {
+            glyph(p, icon_, QRectF(x, (height() - size) * .5, size, size), color);
+            if (!iconOnly) {
+                label(p, {x + size + 6, 0, textWidth, height()}, text(), face, color);
+            }
+        };
+        const QRectF thumb = track_->indicator().translated(-pos());
+        QPainterPath clip;
+        clip.addRoundedRect(thumb, thumb.height() / 2, thumb.height() / 2);
+        p.save();
+        p.setClipPath(clip);
+        draw(iconOnly && !t.contrast ? t.action : t.onAction);
+        p.restore();
+        QPainterPath outside;
+        outside.addRect(rect());
+        p.setClipPath(outside.subtracted(clip));
+        draw(underMouse() ? t.text : t.sub);
+        p.setClipping(false);
+        if (keyboardFocus(this)) {
+            panel(p, rect(), height() * .5, Qt::transparent, t.text, 1.5);
+        }
+    }
+
+private:
+    CapsuleSwitch* track_;
+    QString icon_;
+};
+
+CapsuleSwitch::CapsuleSwitch(const QString& name, std::initializer_list<Choice> choices, int selected,
+                             bool iconsOnly, QWidget* parent)
+    : QWidget(parent), iconsOnly_(iconsOnly) {
+    setObjectName(name);
+    setFixedHeight(42);
+    auto* row = new QHBoxLayout(this);
+    row->setContentsMargins(4, 4, 4, 4);
+    row->setSpacing(0);
+    motion_.setParent(this);
+    motion_.setObjectName(name + "Motion");
+    motion_.setDuration(165);
+    motion_.setEasingCurve(QEasingCurve::OutCubic);
+    connect(&motion_, &QVariantAnimation::valueChanged, this, [this](const QVariant& value) {
+        position_ = value.toReal();
+        update();
+    });
+    for (const auto& choice : choices) {
+        auto* segment = new Segment(this, choice);
+        group_.addButton(segment, choice.id);
+        const int index = row->count();
+        row->addWidget(segment, 1);
+        if (choice.id == selected) {
+            position_ = index;
+            segment->setChecked(true);
+        }
+        connect(segment, &QRadioButton::toggled, this, [this, index](bool checked) {
+            if (!checked) {
+                return;
+            }
+            motion_.stop();
+            if (!isVisible() || !animationsEnabled() || theme().contrast) {
+                position_ = index;
+                update();
+                return;
+            }
+            const auto from = position_;
+            {
+                const QSignalBlocker hold(&motion_);
+                motion_.setCurrentTime(0);
+                motion_.setStartValue(from);
+                motion_.setEndValue(qreal(index));
+            }
+            motion_.start();
+        });
+    }
+}
+QRectF CapsuleSwitch::indicator() const {
+    const qreal step = (width() - 8.) / layout()->count();
+    return {4 + step * position_, 4, step, height() - 8.};
+}
+void CapsuleSwitch::paintEvent(QPaintEvent*) {
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing);
+    const auto& t = theme();
+    panel(p, rect(), height() * .5, t.soft, t.line);
+    const auto thumb = indicator();
+    const auto radius = thumb.height() * .5;
+    if (iconsOnly_ && !t.contrast) {
+        panel(p, thumb.translated(0, 1.5), radius, QColor(0, 0, 0, t.dark ? 45 : 16), Qt::transparent, 0);
+        panel(p, thumb, radius, t.dark ? t.hover : t.window, t.dark ? t.sourceEdge : t.line);
+    } else {
+        panel(p, thumb, radius, t.action, Qt::transparent, 0);
+    }
+}
+
+TrayMenu::TrayMenu(QWidget* parent) : QMenu(parent) {
+    setObjectName("trayMenu");
+    setWindowFlags(Qt::Popup | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint);
+    setAttribute(Qt::WA_TranslucentBackground);
+    setFont(ui::font(13));
+    setMinimumWidth(116);
+    setStyleSheet("QMenu#trayMenu { background: transparent; border: none; padding: 4px; }"
+                  "QMenu#trayMenu::item { padding: 4px 10px 4px 31px; }"
+                  "QMenu#trayMenu::separator { height: 5px; margin: 0; background: transparent; }");
+}
+void TrayMenu::paintEvent(QPaintEvent*) {
+    const auto& t = theme();
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing);
+    panel(p, rect(), 10, t.popup, t.line);
+    // Keep QMenu's hit testing, keyboard navigation and screen-edge positioning.
+    for (auto* action : actions()) {
+        const QRect area = actionGeometry(action);
+        if (area.isEmpty()) {
+            continue;
+        }
+        const int cy = area.y() + area.height() / 2;
+        if (action->isSeparator()) {
+            p.fillRect(area.x() + 7, cy, area.width() - 14, 1, t.line);
+            continue;
+        }
+        const bool active = action->isEnabled() && action == activeAction();
+        const bool exit = action->data() == "power";
+        QColor ink = active && exit ? t.danger : action->isEnabled() ? t.text : t.sub;
+        if (active) {
+            panel(p, area, 6, t.contrast ? t.action : t.chosen);
+            if (t.contrast) {
+                ink = t.onAction;
+            }
+        }
+        if (!action->isEnabled() && !t.contrast) {
+            p.setOpacity(.55);
+        }
+        glyph(p, action->data().toString(), QRectF(area.x() + 8, cy - 7.5, 15, 15), active ? ink : t.sub);
+        label(p, area.adjusted(31, 0, -6, 0), action->text(), font(), ink);
+        p.setOpacity(1);
+    }
+}
+
 Button::Button(const QString& name, QString symbol, const QString& text, Style style, QWidget* parent)
     : QAbstractButton(parent), symbol_(std::move(symbol)), style_(style) {
     setText(text);
@@ -522,10 +687,10 @@ void VolumeSlider::wheelEvent(QWheelEvent* e) {
 }
 
 OutputRow::OutputRow(Entry d, QWidget* parent)
-    : QCheckBox(parent), entry(std::move(d)),
-      mute_(new Button(entry.name + " 静音", "speaker", "", Button::Tool, this)),
+    : QCheckBox(parent), entry(std::move(d)), volume_(new QWidget(this)),
+      mute_(new Button(entry.name + " 静音", "speaker", "", Button::Tool, volume_)),
       retry_(new Button(entry.name + " 重试", "", "重试", Button::Secondary, this)),
-      slider_(new VolumeSlider(this)) {
+      slider_(new VolumeSlider(volume_)), percent_(new QLabel(volume_)) {
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     setMinimumWidth(0);
     setFixedHeight(74);
@@ -534,10 +699,26 @@ OutputRow::OutputRow(Entry d, QWidget* parent)
     setCursor(Qt::PointingHandCursor);
     setAccessibleName(entry.name);
     setObjectName("targetRow");
+    volume_->setObjectName("targetVolumeControls");
+    volume_->setCursor(Qt::ArrowCursor);
+    auto* controls = new QHBoxLayout(volume_);
+    controls->setContentsMargins(0, 0, 0, 0);
+    controls->setSpacing(0);
+    mute_->setFixedSize(30, 32);
+    slider_->setFixedHeight(32);
+    controls->addWidget(mute_);
+    controls->addWidget(slider_, 1);
+    percent_->setObjectName("targetPercent");
+    percent_->setFont(ui::font(13));
+    percent_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    percent_->setFixedWidth(percent_->fontMetrics().horizontalAdvance("100%") + 6);
+    controls->addWidget(percent_);
     slider_->setObjectName("targetVolume");
     slider_->setAccessibleName(entry.name + " 转发音量");
     mute_->setObjectName("targetMute");
     retry_->setObjectName("targetRetry");
+    // QAbstractButton can repaint before clicked() reaches the main window.
+    connect(this, &QCheckBox::toggled, this, &OutputRow::layoutControls);
     connect(mute_, &QAbstractButton::clicked, this, [this] {
         if (onMute) {
             onMute();
@@ -553,58 +734,80 @@ OutputRow::OutputRow(Entry d, QWidget* parent)
             onLevel(value);
         }
     });
+    layoutControls();
     updateState(false, 100, entry.detail, false, false);
 }
-int OutputRow::reserved() const {
-    if (!retry_->isHidden()) {
-        return 92;
-    }
-    if (!slider_->isHidden()) {
-        return width() < 400 ? 146 : width() < 500 ? 177 : 226;
-    }
-    return entry.icon == "bt" && width() > 450 ? 131 : 18;
-}
 void OutputRow::layoutControls() {
-    const int y = (height() - 32) / 2;
-    retry_->setGeometry(width() - 80, y, 64, 32);
-    const int left = width() - reserved();
-    mute_->setGeometry(left, y, 30, 32);
-    slider_->setGeometry(left + 31, y, width() - left - 87, 32);
+    constexpr int gap = 10;
+    constexpr int controlHeight = 32;
+    const int cy = height() / 2;
+    const int indent = width() < 410 ? 77 : 95;
+    const int right = width() - 16;
+    const bool gain = isChecked() && entry.available && !warning_;
+    nameRect_ = {indent, cy - 25, right - indent, 23};
+    statusRect_ = {indent, cy + 2, right - indent, 24};
+    if (gain) {
+        constexpr int detailWidth = 156;
+        const int controlWidth = std::clamp(statusRect_.width() - gap - detailWidth, 132, 210);
+        statusRect_.setWidth(statusRect_.width() - gap - controlWidth);
+        // Give long names the entire first line. Align the controls with the detail below.
+        const QFontMetrics titleFont(ui::font(15, QFont::DemiBold));
+        const bool below = width() < 540 || titleFont.horizontalAdvance(entry.name) > statusRect_.width();
+        const int center = below ? statusRect_.y() + statusRect_.height() / 2 : cy;
+        volume_->setGeometry(right - controlWidth, center - controlHeight / 2, controlWidth, controlHeight);
+        if (!below) {
+            nameRect_.setWidth(statusRect_.width());
+        }
+    } else if (warning_) {
+        retry_->setGeometry(right - 64, cy - controlHeight / 2, 64, controlHeight);
+        nameRect_.setRight(retry_->x() - gap - 1);
+        statusRect_.setRight(nameRect_.right());
+    } else if (entry.icon == "bt" && width() > 450) {
+        nameRect_.setRight(right - 122);
+        statusRect_.setRight(nameRect_.right());
+    }
+    volume_->setVisible(gain);
+    retry_->setVisible(warning_);
+    // Visibility alone invalidates only the child area, leaving old text outside it.
+    update();
 }
 void OutputRow::resizeEvent(QResizeEvent* e) {
     layoutControls();
     QCheckBox::resizeEvent(e);
 }
 bool OutputRow::hitButton(const QPoint& pos) const {
-    return rect().contains(pos) && (!isChecked() || pos.x() < width() - reserved());
+    return rect().contains(pos) && (volume_->isHidden() || !volume_->geometry().contains(pos)) &&
+           (retry_->isHidden() || !retry_->geometry().contains(pos));
 }
 void OutputRow::updateState(bool selected, int level, QString status, bool live, bool warning) {
+    const bool relayout = isChecked() != selected || warning_ != warning;
     if (isChecked() != selected) {
         QSignalBlocker hold(this);
         setChecked(selected);
     }
-    if (status != status_ || level_ != level || live_ != live || warning_ != warning) {
+    if (status != status_ || live_ != live || warning_ != warning) {
         status_ = std::move(status);
-        level_ = level;
         live_ = live;
         warning_ = warning;
         setAccessibleDescription(status_);
         setToolTip(entry.name + "\n" + entry.detail + (status_ == entry.detail ? "" : "\n" + status_));
         update();
     }
-    const bool gain = selected && entry.available && !warning;
-    mute_->setVisible(gain);
-    slider_->setVisible(gain);
-    retry_->setVisible(warning);
+    if (relayout) {
+        layoutControls();
+    }
     if (slider_->value() != level) {
         QSignalBlocker hold(slider_);
         slider_->setValue(level);
     }
-    mute_->setSymbol(level ? "speaker" : "mute");
-    const QString hint = level ? "静音" : "取消静音";
-    mute_->setToolTip(hint);
-    mute_->setAccessibleName(entry.name + " " + hint);
-    layoutControls();
+    if (level_ != level) {
+        level_ = level;
+        percent_->setText(QString::number(level) + "%");
+        mute_->setSymbol(level ? "speaker" : "mute");
+        const QString hint = level ? "静音" : "取消静音";
+        mute_->setToolTip(hint);
+        mute_->setAccessibleName(entry.name + " " + hint);
+    }
 }
 void OutputRow::paintEvent(QPaintEvent*) {
     QPainter p(this);
@@ -622,22 +825,18 @@ void OutputRow::paintEvent(QPaintEvent*) {
     if (checked) {
         glyph(p, "tick", QRectF(18, cy - 7.5, 15, 15), t.onAction);
     }
-    const int indent = width() < 410 ? 77 : 95;
+    const int indent = nameRect_.left();
     glyph(p, entry.icon, QRectF(indent == 77 ? 43 : 52, cy - 12, 24, 24), checked ? t.text : t.sub);
-    const int room = width() - indent - reserved() - 6;
-    label(p, {indent, cy - 24, room, 25}, entry.name, ui::font(15, QFont::DemiBold), t.text);
+    label(p, nameRect_, entry.name, ui::font(15, QFont::DemiBold), t.text);
     QColor statusColor = warning_ ? t.warning : live_ ? t.positive : t.sub;
     const int dot = live_ || warning_ ? 11 : 0;
     if (dot) {
         p.setPen(Qt::NoPen);
         p.setBrush(statusColor);
-        p.drawEllipse(QPointF(indent + 3, cy + 13), 3, 3);
+        p.drawEllipse(QPointF(indent + 3, statusRect_.center().y() + .5), 3, 3);
     }
-    label(p, {indent + dot, cy + 1, room - dot, 24}, status_, ui::font(13), statusColor);
-    if (!slider_->isHidden()) {
-        label(p, {width() - 58, cy - 14, 42, 28}, QString::number(level_) + "%", ui::font(13), t.sub,
-              Qt::AlignRight | Qt::AlignVCenter);
-    } else if (!warning_ && entry.icon == "bt" && width() > 450) {
+    label(p, statusRect_.adjusted(dot, 0, 0, 0), status_, ui::font(13), statusColor);
+    if (volume_->isHidden() && !warning_ && entry.icon == "bt" && width() > 450) {
         label(p, {width() - 128, cy - 14, 112, 28}, "延迟可能较高", ui::font(13), t.sub,
               Qt::AlignRight | Qt::AlignVCenter);
     }
