@@ -1,0 +1,742 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>AudioRepeater · 单源多输出交互原型</title>
+<style>
+:root {
+  color-scheme: light;
+  --desk: oklch(95% .009 255); --window: oklch(99.8% .001 245);
+  --soft: oklch(97.5% .005 255); --over: oklch(95% .01 255);
+  --text: oklch(24% .035 259); --sub: oklch(46% .033 258);
+  --line: oklch(90.5% .012 255); --stroke: oklch(62% .025 255);
+  --action: oklch(50% .191 264); --active: oklch(46% .18 264);
+  --on-action: oklch(100% 0 0); --muted-action: oklch(95% .023 258);
+  --source: oklch(97.5% .013 256); --source-edge: oklch(89% .037 259);
+  --positive: oklch(43% .10 168); --signal: oklch(60% .13 169);
+  --limit: oklch(48% .115 56); --danger: oklch(51% .18 26);
+  --popup: var(--window); --chosen: oklch(95.4% .023 260);
+  --popup-shadow: 0 10px 30px oklch(26% .04 260 / .13), 0 2px 6px oklch(26% .04 260 / .06);
+  --shadow: 0 15px 54px oklch(30% .034 249 / .12), 0 2px 5px oklch(30% .034 249 / .06);
+  --font: "Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif;
+  --r: 12px; --inset: clamp(14px,4vw,26px); --gap: 12px; --height: 74px;
+  --small: 13px; --body: 16px; --ease: cubic-bezier(.22,1,.36,1);
+}
+:root[data-theme=dark] {
+  color-scheme: dark;
+  --desk: oklch(19% .018 259); --window: oklch(24% .018 258);
+  --soft: oklch(27% .019 258); --over: oklch(31% .022 258);
+  --text: oklch(95% .01 258); --sub: oklch(77% .021 258);
+  --line: oklch(37% .021 258); --stroke: oklch(68% .017 258);
+  --action: oklch(77% .12 262); --active: oklch(83% .09 262);
+  --on-action: oklch(20% .044 260); --muted-action: oklch(33% .066 260);
+  --source: oklch(28% .035 258); --source-edge: oklch(42% .059 260);
+  --positive: oklch(78% .14 164); --signal: oklch(73% .145 165);
+  --limit: oklch(81% .132 78); --danger: oklch(72% .165 28);
+  --popup: oklch(27% .018 258); --chosen: oklch(33% .047 257);
+  --popup-shadow: 0 12px 32px oklch(6% .012 260 / .38), 0 2px 8px oklch(6% .012 260 / .22);
+}
+* {box-sizing:border-box}
+html,body {margin:0; background:var(--desk); color:var(--text); font:400 var(--body)/1.45 var(--font)}
+body {display:grid;grid-template-columns:minmax(0,1fr);min-height:100svh;place-items:center;padding:18px 10px 28px}
+button,input {font:inherit;color:inherit;accent-color:var(--action)}
+button,label[for],input[type=checkbox],input[type=range] {cursor:pointer}
+button {border:0;background:transparent;padding:0;display:inline-flex;align-items:center;justify-content:center;gap:7px;border-radius:7px}
+button,.check,.line-row,.choice,.mode {transition:background-color .12s,border-color .12s,transform .12s var(--ease),color .12s}
+button:enabled:hover {background:var(--over)}
+button:enabled:active {transform:scale(.97)}
+button:disabled {cursor:default}
+:focus-visible {outline:2px solid var(--action);outline-offset:3px}
+svg {width:19px;height:19px;display:block;fill:none;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round;stroke-width:1.75;flex-shrink:0}
+h1,h2,p {margin:0}
+[hidden]{display:none!important}
+.review {width:min(680px,100%);min-width:0}
+.preview-bar,.row,.settings-title,.foot,.head,.tools,.brand,.line-row,.gain,.source,.select-source,.subline,.centered,.source-aux,.scene,.subrow {display:flex;align-items:center}
+.preview-bar,.row,.settings-title,.foot,.head,.source,.subrow {justify-content:space-between}
+.preview-bar {flex-wrap:wrap;gap:6px;color:var(--sub);font-size:var(--small);margin:0 3px 12px}
+.preview-bar strong{color:var(--text);font-weight:600}
+.scene {gap:6px;flex-wrap:wrap}
+.scene-pick {border:1px solid var(--line);border-radius:8px;background:var(--window);color:var(--text);padding:5px 9px;gap:9px}
+.scene-pick svg {width:14px;height:14px;color:var(--sub)}
+.window {background:var(--window);border:1px solid var(--line);border-radius:16px;box-shadow:var(--shadow);position:relative}
+.head {height:56px;padding:0 12px 0 var(--inset)}
+.brand {gap:10px;font-size:17px;letter-spacing:-.3px;font-weight:650}
+.logo {width:27px;height:27px;stroke:none;color:var(--action)}
+.tools {gap:3px;color:var(--sub)}
+.icon {width:34px;height:34px;color:var(--sub)}
+.tools .close:hover {background:var(--danger);color:var(--window)}
+.tools .bar {height:14px;width:1px;margin:0 6px;background:var(--line)}
+.content {padding:12px var(--inset) 0}
+.row {min-height:28px;gap:8px;margin:0 0 9px}
+.row h2 {font-size:16px;font-weight:650;display:flex;gap:10px;align-items:baseline}
+.note,.caption,.subline,.minor,.count,.link {color:var(--sub);font-size:var(--small);font-weight:400}
+.note {display:flex;align-items:center;gap:5px}
+.source {width:100%;text-align:left;padding:16px;gap:12px;min-height:86px;background:var(--source);border:1px solid var(--source-edge);border-radius:var(--r)}
+.source:enabled:hover {background:var(--source);border-color:color-mix(in oklch,var(--action) 55%,var(--source-edge))}
+button[role=combobox]:enabled:active {transform:none;background:var(--muted-action)}
+button[role=combobox]:is([aria-expanded=true],:focus-visible) {border-color:var(--action);outline:0}
+button[role=combobox]:focus-visible {box-shadow:inset 0 0 0 1px var(--action)}
+.chevron {transition:transform .145s ease-in-out}
+[aria-expanded=true] .chevron {transform:rotate(180deg);transition-duration:.18s;color:var(--action)}
+.select-source {gap:14px;min-width:0;flex:1}
+.source-icon {width:50px;height:50px;background:var(--muted-action);color:var(--action);border-radius:13px;display:grid;place-items:center;flex-shrink:0}
+.source-icon svg {width:29px;height:29px;stroke-width:1.7}
+.who {min-width:0;flex:1}
+.name {display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:var(--body);font-weight:600}
+.select-source .name {font-size:19px;letter-spacing:-.3px}
+.subline {gap:6px;margin-top:3px;flex-wrap:wrap}
+.source-aux {gap:17px;color:var(--sub)}
+.source-aux svg {width:17px}
+.meter {display:flex;align-items:center;gap:3px}
+.meter i {width:4px;height:17px;border-radius:1.5px;background:var(--source-edge)}
+.meter i.lit {background:var(--signal)}
+.picker-menu {
+  position:fixed;z-index:10;display:grid;gap:2px;overflow:auto;overscroll-behavior:contain;
+  padding:6px;border-radius:var(--r);border:1px solid var(--line);box-shadow:var(--popup-shadow);
+  background:var(--popup);color:var(--text);scrollbar-width:thin;scrollbar-color:var(--stroke) transparent;
+  user-select:none;clip-path:inset(0 0 100% 0 round var(--r));
+  transition:clip-path .145s ease-in-out;
+}
+.picker-menu.above {clip-path:inset(100% 0 0 0 round var(--r))}
+.picker-menu.visible {clip-path:inset(-20px -38px -48px -38px round var(--r));transition:clip-path .18s ease-out}
+.picker-menu[inert] {pointer-events:none}
+.choice {
+  display:flex;align-items:center;gap:13px;min-width:0;min-height:48px;padding:8px 13px;
+  border-radius:8px;cursor:pointer;font-size:15px;line-height:1.4;
+}
+.choice-icon {width:25px;display:grid;place-items:center;color:var(--sub);flex:none}
+.choice-icon svg {width:22px;height:22px}
+.choice-name {min-width:0;display:flex;align-items:center;gap:9px;flex:1}
+.choice-title {white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:500}
+.choice-default {flex:none;font-size:12px;color:var(--sub);border-radius:5px;padding:1px 6px;background:var(--over)}
+.choice-meta {font-size:var(--small);white-space:nowrap;color:var(--sub);font-variant-numeric:tabular-nums}
+.choice-mark {width:18px;height:18px;flex:none;color:var(--action);visibility:hidden;stroke-width:2.35}
+.choice[aria-selected=true] {background:var(--chosen)}
+.choice[aria-selected=true] .choice-title {font-weight:600}
+.choice[aria-selected=true] .choice-icon {color:var(--action)}
+.choice[aria-selected=true] .choice-mark {visibility:visible}
+.choice[aria-selected=true] .choice-default {color:var(--action);background:transparent;padding-inline:0}
+.choice[aria-disabled=true] {color:var(--sub);cursor:default}
+.choice:not([aria-disabled=true]):hover {background:var(--over)}
+.choice[aria-selected=true]:hover {background:color-mix(in oklch,var(--chosen) 92%,var(--action))}
+.choice:not([aria-disabled=true]):active {background:var(--muted-action)}
+.picker-menu.keyboard .choice.focused {outline:2px solid var(--action);outline-offset:-2px}
+.picker-menu.compact {padding:5px;border-radius:10px}
+.compact .choice {min-height:35px;font-size:var(--small);padding:6px 10px;gap:13px;justify-content:space-between;border-radius:6px}
+.compact .choice-mark {width:15px;height:15px}
+@media(min-width:580px) {
+  #sources .choice {padding-inline:10px;gap:14px}
+  .choice-icon {width:50px}
+  .choice-icon svg {width:23px;height:23px}
+}
+#sources {box-shadow:0 0 0 1px var(--window),var(--popup-shadow)}
+.outputs {margin-top:20px;transition:opacity .12s}
+@media(forced-colors:none) {.content:has(#pick[aria-expanded=true]) .outputs {opacity:.5}}
+.link {min-height:30px;padding:3px 6px;gap:5px}
+.link svg {width:16px;height:16px}
+.list {border:1px solid var(--line);border-radius:var(--r);overflow-y:auto;max-height:min(46vh,calc(5 * var(--height)));min-height:calc(2 * var(--height));scrollbar-width:thin}
+.line-row {gap:var(--gap);padding:0 16px;min-height:var(--height);position:relative;cursor:pointer}
+.line-row+.line-row {border-top:1px solid var(--line)}
+.line-row:hover {background:var(--soft)}
+.line-row:active {background:var(--over)}
+.line-row:has(input[type=checkbox]:focus-visible){box-shadow:inset 0 0 0 2px var(--action);border-radius:6px}
+.check {width:19px;height:19px;border-radius:5px;appearance:none;flex:none;background:var(--window);border:1.5px solid var(--stroke);margin:0;display:grid;place-items:center}
+.check:checked {background:var(--action);border-color:var(--action)}
+.check:checked:after {content:"";width:9px;height:5px;transform:translateY(-1px) rotate(-45deg);border-bottom:2px solid var(--on-action);border-left:2px solid var(--on-action)}
+.check:active {transform:scale(.9)}
+.device {width:36px;display:grid;place-items:center;color:var(--sub)}
+.device svg {width:24px;height:24px}
+.selected .device {color:var(--text)}
+.line-row .name {font-size:15px}
+.on,.issue {display:inline-flex;align-items:center;gap:5px;font-weight:500}
+.on {color:var(--positive)}
+.issue {color:var(--limit)}
+.on:before,.issue:before {content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+.issue svg {width:14px;height:14px}
+.gain {gap:6px;color:var(--sub);font-size:var(--small)}
+.gain button {color:var(--sub);width:29px;height:30px}
+.gain output {width:39px;text-align:right;font-variant-numeric:tabular-nums}
+.gain input {appearance:none;height:28px;width:112px;margin:0;background:transparent}
+.gain input::-webkit-slider-runnable-track {background:linear-gradient(to right,var(--action) var(--fill),var(--line) var(--fill));height:4px;border-radius:4px}
+.gain input::-webkit-slider-thumb {appearance:none;width:13px;height:13px;background:var(--action);border-radius:50%;margin-top:-4.5px;box-shadow:0 0 0 2px var(--window);transition:transform .12s}
+.gain input:hover::-webkit-slider-thumb {transform:scale(1.15)}
+.gain input:active::-webkit-slider-thumb {transform:scale(.92)}
+.gain input::-moz-range-track {background:var(--line);height:4px;border-radius:4px}
+.gain input::-moz-range-progress {background:var(--action);height:4px;border-radius:4px}
+.gain input::-moz-range-thumb {background:var(--action);width:13px;height:13px;border-radius:50%;border:none}
+.foot {gap:8px;margin-top:22px;padding:18px var(--inset);background:var(--soft);border-top:1px solid var(--line);border-radius:0 0 16px 16px}
+.status {min-width:0}
+.status strong {display:flex;align-items:center;gap:8px;font-weight:600;font-size:15px}
+.status strong svg {color:var(--positive)}
+.status.warn strong svg {color:var(--limit)}
+.status .caption {margin-top:4px}
+.primary {height:44px;font-size:15px;font-weight:600;background:var(--action);color:var(--on-action);padding:0 21px;gap:8px;border-radius:9px;flex:none}
+.primary:enabled:hover {background:var(--active)}
+.primary:disabled {color:var(--sub);background:var(--line)}
+.primary svg {height:17px;width:17px}
+.secondary {font-size:var(--small);color:var(--action);padding:6px 11px;border:1px solid var(--source-edge);background:var(--muted-action);font-weight:600}
+.secondary:hover {border-color:var(--action)}
+.empty {display:grid;place-items:center;gap:10px;padding:30px 14px;text-align:center;color:var(--sub);font-size:14px}
+.empty svg {width:30px;height:30px}
+dialog {background:var(--window);color:var(--text);border:1px solid var(--line);border-radius:15px;padding:20px;width:min(420px,92vw);box-shadow:var(--shadow)}
+dialog::backdrop {background:oklch(16% .032 255 / .33)}
+dialog[open],.resume {animation:enter .2s var(--ease)}
+@keyframes enter {from {transform:translateY(5px);opacity:.45} to {transform:translateY(0);opacity:1}}
+.settings-title {margin-bottom:12px}
+.settings-title h2 {font-weight:650;font-size:20px}
+.mode {display:flex;align-items:start;gap:10px;padding:12px;margin-top:9px;border:1px solid var(--line);border-radius:10px;cursor:pointer;font-size:15px}
+.mode:has(:checked) {border-color:var(--action);background:var(--source)}
+.mode:hover {background:var(--soft)}
+.mode:active {transform:scale(.99)}
+.mode input {margin:5px 0 0;width:15px;height:15px;flex:none}
+.mode .caption {display:block;margin-top:3px}
+.subrow {margin-top:15px;gap:10px}
+.subrow .primary {height:36px}
+.setting-info {margin:15px 0 0;background:var(--soft);border-radius:8px;padding:12px;font-size:var(--small);color:var(--sub)}
+.centered {gap:9px;justify-content:center}
+.resume {display:grid;justify-items:center;gap:16px;padding:30px 16px;text-align:center}
+.resume .logo {width:52px;height:52px}
+.resume h2 {font-size:24px}
+.review-note {font-size:var(--small);line-height:1.5;margin:12px 0 0;text-align:center;color:var(--sub)}
+@media(min-width:580px) and (min-height:780px) {.list {max-height:min(calc(100svh - 480px),calc(5 * var(--height)))}}
+@media(min-width:580px) and (max-height:779px) {
+  :root {--height:68px}
+  body {padding-block:8px 12px}
+  .preview-bar {margin-bottom:8px}
+  .head {height:48px}
+  .content {padding-top:6px}
+  .source {padding-block:11px;min-height:74px}
+  .foot {padding-block:13px}
+  .outputs,.foot {margin-top:14px}
+  .review-note {margin-top:8px}
+  .list {max-height:max(125px,calc(100svh - 400px));min-height:125px}
+}
+@media(max-width:579px) {
+  :root {--height:69px;--gap:8px;--small:12px}
+  .head {height:49px;padding-inline:var(--inset) 5px}
+  .tools {gap:0}.tools .bar {margin:0 3px}
+  .brand {font-size:16px;gap:7px}.logo {width:23px;height:23px}
+  .preview-bar {justify-content:space-between}
+  .preview-bar>span {font-size:0}
+  .preview-bar>span strong,.preview-bar>span:after {font-size:var(--small)}
+  .preview-bar>span:after {content:" · 无声演示"}
+  .source {padding:12px;min-height:72px;gap:6px}
+  .source-icon {width:39px;height:39px}
+  .source-icon svg {width:24px;height:24px}
+  .select-source,.source-aux {gap:9px}
+  .select-source .name {font-size:16px}
+  .meter i {width:3px;height:13px}
+  .meter i:nth-child(n+13) {display:none}
+  .choice {min-height:46px;padding:8px 10px;gap:9px;font-size:14px}
+  .choice-name {gap:6px}
+  .choice-icon,.choice-icon svg {width:20px;height:20px}
+  .choice-default {font-size:11px}
+  .line-row {padding:10px;flex-wrap:wrap}
+  .device {width:26px}.device svg {width:21px;height:21px}
+  .line-row .name {font-size:14px}
+  .line-row .who {min-width:115px}
+  .gain {flex-basis:100%;padding-left:54px;gap:4px}
+  .gain input {min-width:50px;flex:1}
+  .primary {padding-inline:13px;height:41px;font-size:14px;gap:5px}
+  .status strong {font-size:14px;gap:5px}
+  .outputs,.foot {margin-top:15px}
+  .list {max-height:clamp(125px,calc(100svh - 420px),440px);min-height:125px}
+  .foot {padding-block:13px}
+}
+@media(max-width:479px) {
+  .picker-menu:not(.compact) .choice {display:grid;grid-template-columns:22px minmax(0,1fr) 18px;gap:2px 10px;padding-block:7px}
+  .choice-icon {grid-column:1;grid-row:1/3}
+  .choice-name {grid-column:2;grid-row:1}
+  .choice-meta {grid-column:2;grid-row:2}
+  .picker-menu:not(.compact) .choice-mark {grid-column:3;grid-row:1/3}
+}
+@media(max-width:380px) {
+  .meter,.tools .bar,.minor,.preview-bar>span:after {display:none}
+  .brand {font-size:14px}.tools .icon {width:28px}
+  .row h2 {font-size:14px;gap:6px}
+  .foot {flex-wrap:wrap}.foot .primary {width:100%}
+  .list {max-height:max(125px,calc(100svh - 484px))}
+}
+@media(max-height:650px) {
+  body {padding-block:6px}
+  .preview-bar {margin-bottom:5px}
+  .content {padding-top:5px}
+  .review-note {display:none}
+  .empty {padding-block:11px}
+}
+@media(prefers-reduced-motion:reduce) {*,*:before,*:after {animation:none!important;transition:none!important}}
+@media(forced-colors:active) {.check {appearance:auto}.check:after {display:none}.primary {border:1px solid ButtonText}.gain input {appearance:auto}.meter {display:none}}
+@media(forced-colors:active) {
+  .picker-menu {border-color:ButtonText}
+  button[role=combobox]:focus-visible,.picker-menu.keyboard .choice.focused {outline:2px solid Highlight}
+  .choice[aria-selected=true] .choice-mark {color:Highlight}
+  .choice[aria-disabled=true] {color:GrayText}
+}
+</style>
+</head>
+<body>
+<svg width="0" height="0" aria-hidden="true" style="position:absolute;width:0;height:0">
+<defs>
+  <symbol id="i-logo" viewBox="0 0 32 32">
+    <rect x="1" y="1" width="30" height="30" rx="9" fill="currentColor"/>
+    <path d="M6.5 14v4m4-8v12m4-15v18m4-13v8m0-8c0-3 2-4 5-4m-5 12c0 3 2 4 5 4m-5-8h7" style="stroke:var(--on-action)" stroke-width="2.25" />
+  </symbol>
+  <symbol id="i-headset" viewBox="0 0 24 24"><path d="M3 15v-3a9 9 0 0 1 18 0v3M3 15a2 2 0 0 1 2-2h3v8H5a2 2 0 0 1-2-2zm18 0a2 2 0 0 0-2-2h-3v8h3a2 2 0 0 0 2-2z"/></symbol>
+  <symbol id="i-hdmi" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="M10 9v6l5-3-5-3Z"/></symbol>
+  <symbol id="i-speakers" viewBox="0 0 24 24"><rect x="2" y="3" width="8" height="18" rx="2"/><rect x="14" y="3" width="8" height="18" rx="2"/><path d="M6 7h.01M18 7h.01" stroke-width="2.3"/><circle cx="6" cy="15" r="1.9"/><circle cx="18" cy="15" r="1.9"/></symbol>
+  <symbol id="i-bt" viewBox="0 0 24 24"><path d="m6 7 12 10-6 5V2l6 5L6 17"/></symbol>
+  <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M12 17v4m-4 0h8"/></symbol>
+  <symbol id="i-speaker" viewBox="0 0 24 24"><path d="M3 9h4l5-4v14l-5-4H3zm13-.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14"/></symbol>
+  <symbol id="i-mute" viewBox="0 0 24 24"><path d="M3 9h4l5-4v14l-5-4H3zm13 .5 5 5m0-5-5 5"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><path d="M3 6h4m4 0h10M3 12h10m4 0h4M3 18h4m4 0h10"/><circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="9" cy="18" r="2"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.6 14.1A9 9 0 0 1 9.9 3.4a9 9 0 1 0 10.7 10.7Z"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4M17.6 17.6 19 19M5 19l1.4-1.4M17.6 6.4 19 5"/><circle cx="12" cy="12" r="4.5"/></symbol>
+  <symbol id="i-dismiss" viewBox="0 0 24 24"><path d="m5 5 14 14M19 5 5 19"/></symbol>
+  <symbol id="i-mini" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+  <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="i-tick" viewBox="0 0 24 24"><path d="m4.5 12.5 5 5 10-11"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2.5"/><path d="M8 10V7a4 4 0 1 1 8 0v3m-4 5v2"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0-.8 6M20 5v5h-5"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M6 4a1 1 0 0 1 1.4-.9l13 8a1 1 0 0 1 0 1.8l-13 8A1 1 0 0 1 6 20Z" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-pulse" viewBox="0 0 24 24"><path d="M3 10v4m4.5-8v12M12 3v18m4.5-14v10M21 10v4" stroke-width="2.5"/></symbol>
+  <symbol id="i-ok" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v4.5m0 3.5h.01"/></symbol>
+</defs>
+</svg>
+<main class="review">
+  <header class="preview-bar">
+    <span><strong>交互原型</strong>　模拟设备，不播放声音</span>
+    <div class="scene">
+      <label for="scenario" id="scene-label">预览场景</label>
+      <button type="button" id="scenario" class="scene-pick" role="combobox" aria-controls="scenes"
+              aria-haspopup="listbox" aria-expanded="false" aria-labelledby="scene-label scene-name">
+        <span id="scene-name">正在转发</span><svg class="chevron" aria-hidden="true"><use href="#i-chevron"/></svg>
+      </button>
+      <button type="button" class="icon" id="theme" aria-label="切换深色外观" title="切换深色外观"><svg aria-hidden="true"><use href="#i-moon"/></svg></button>
+    </div>
+  </header>
+  <article class="window" id="window" aria-label="AudioRepeater 主窗口">
+    <header class="head">
+      <h1 class="brand"><svg aria-hidden="true" class="logo"><use href="#i-logo"/></svg>AudioRepeater</h1>
+      <div class="tools">
+        <button class="icon" id="config" aria-label="设置与设备详情" title="设置与设备详情"><svg aria-hidden="true"><use href="#i-settings"/></svg></button>
+        <span class="bar"></span>
+        <button class="icon" id="minimize" title="最小化到托盘" aria-label="最小化到托盘"><svg aria-hidden="true"><use href="#i-mini"/></svg></button>
+        <button class="icon close" id="exit" aria-label="停止并退出" title="停止并退出"><svg aria-hidden="true"><use href="#i-dismiss"/></svg></button>
+      </div>
+    </header>
+    <div class="content">
+      <section aria-labelledby="from">
+        <div class="row"><h2 id="from">声音来源</h2><p class="note" id="notice"></p></div>
+        <button type="button" class="source" id="pick" role="combobox" aria-controls="sources"
+                aria-haspopup="listbox" aria-expanded="false" aria-labelledby="from source-name" aria-describedby="notice"></button>
+      </section>
+      <section class="outputs" aria-labelledby="to">
+        <div class="row">
+          <h2 id="to">输出设备 <span class="count" id="count"></span></h2>
+          <button class="link" id="refresh"><svg aria-hidden="true"><use href="#i-refresh"/></svg><span>刷新设备</span></button>
+        </div>
+        <div class="list" id="list" role="group" aria-labelledby="to"></div>
+      </section>
+    </div>
+    <footer class="foot">
+      <div class="status" id="status" role="status" aria-live="polite"></div>
+      <button class="primary" id="toggle"></button>
+    </footer>
+  </article>
+  <section id="resume" class="window resume" hidden></section>
+  <p class="review-note" id="hint">试着勾选蓝牙耳机，或切换到「单路掉线」查看其他输出。</p>
+</main>
+<div id="sources" class="picker-menu" role="listbox" aria-labelledby="from" hidden></div>
+<div id="scenes" class="picker-menu compact" role="listbox" aria-labelledby="scene-label" hidden></div>
+<dialog id="settings" aria-labelledby="settingsTitle">
+  <form method="dialog">
+    <div class="settings-title">
+      <h2 id="settingsTitle">转发设置</h2>
+      <button type="submit" class="icon" value="cancel" title="关闭" aria-label="关闭"><svg aria-hidden="true"><use href="#i-dismiss"/></svg></button>
+    </div>
+    <p class="caption">缓冲策略</p>
+    <label class="mode"><input type="radio" name="mode" value="auto">
+      <span>自动低延迟<span class="caption">每台设备独立调节，优先尽快出声。</span></span></label>
+    <label class="mode"><input type="radio" name="mode" value="stable">
+      <span>稳定优先<span class="caption">增加缓冲余量，适合偶尔出现断音的设备。</span></span></label>
+    <div class="setting-info" id="details"></div>
+    <div class="subrow"><span class="caption">设置在下次开始转发时生效</span><button type="submit" value="save" class="primary">完成</button></div>
+  </form>
+</dialog>
+<script>
+"use strict";
+const doc = id => document.getElementById(id);
+const icon = (id, cls="") => `<svg class="${cls}" aria-hidden="true"><use href="#i-${id}"/></svg>`;
+const devices = [
+  {id: "usb", name:"游戏耳机", type:"USB", rate:"48", icon:"headset"},
+  {id: "card", name:"HDMI 采集卡", type:"HDMI", rate:"48", icon:"hdmi"},
+  {id: "desk", name:"桌面音箱", type:"USB", rate:"44.1", icon:"speakers"},
+  {id: "bt", name:"蓝牙耳机", type:"蓝牙", rate:"48", icon:"bt"},
+  {id: "screen", name:"显示器扬声器", type:"DisplayPort", rate:"48", icon:"monitor"}
+];
+const byId = id => devices.find(item => item.id === id);
+const isSelected = id => state.selected.has(id);
+const online = id => !state.missing.has(id) && !state.empty;
+const isStarted = () => state.phase === "run";
+const activeScene = () => state.phase !== "idle";
+const modes = {auto:"自动低延迟",stable:"稳定优先"};
+let state, ticket, refreshing;
+const sceneNames={running:"正在转发",first:"首次使用",silent:"来源无声",partial:"单路掉线",lost:"来源断开",empty:"没有设备"};
+let picker=null;
+function closePicker(){
+  if(!picker) return;
+  const {trigger,menu}=picker;
+  trigger.setAttribute("aria-expanded","false");
+  trigger.removeAttribute("aria-activedescendant");
+  menu.inert=true;
+  menu.classList.remove("visible");
+  const finish=()=>{
+    if(menu.inert){
+      menu.hidden=true;
+      menu.replaceChildren();
+    }
+  };
+  const motion=menu.getAnimations().find(a=>a.transitionProperty==="clip-path");
+  if(motion)motion.finished.then(finish,finish);
+  else finish();
+  picker=null;
+}
+function focusChoice(index,keyboard,reveal=true){
+  const {trigger,menu,items}=picker;
+  menu.classList.toggle("keyboard",keyboard);
+  items[picker.index]?.classList.remove("focused");
+  picker.index=index;
+  const current=items[index];
+  if(!current) return;
+  current.classList.add("focused");
+  trigger.setAttribute("aria-activedescendant",current.id);
+  if(!reveal) return;
+  const top=current.offsetTop-6, bottom=top+current.offsetHeight+12;
+  if(top<menu.scrollTop) menu.scrollTop=top;
+  else if(bottom>menu.scrollTop+menu.clientHeight) menu.scrollTop=bottom-menu.clientHeight;
+}
+function positionPicker(){
+  if(!picker) return;
+  const {trigger,menu,index}=picker, rect=trigger.getBoundingClientRect();
+  const margin=8,gap=6, width=document.documentElement.clientWidth,height=window.innerHeight;
+  if(rect.bottom<0||rect.top>height) {closePicker();return}
+  const compact=menu.classList.contains("compact");
+  const size=Math.min(compact?152:rect.width,width-2*margin);
+  const x=compact?rect.right-size:rect.left;
+  menu.style.width=size+"px";
+  menu.style.left=Math.min(width-size-margin,Math.max(margin,x))+"px";
+  const above=rect.top-gap-margin, below=height-rect.bottom-gap-margin;
+  const wanted=Math.min(menu.scrollHeight+2,352);
+  const up=below<wanted && above>below;
+  menu.style.maxHeight=Math.max(0,Math.min(up?above:below,352))+"px";
+  menu.style.top=(up?rect.top-gap-menu.offsetHeight:rect.bottom+gap)+"px";
+  menu.classList.toggle("above",up);
+  focusChoice(index,menu.classList.contains("keyboard"));
+}
+function openPicker(trigger,keyboard=false){
+  if(trigger.disabled) return;
+  closePicker();
+  const menu=doc(trigger.getAttribute("aria-controls"));
+  const source=trigger===doc("pick");
+  const options=source ? devices : Object.entries(sceneNames).map(([id,name])=>({id,name}));
+  menu.innerHTML=options.map(d=>{
+    const chosen=trigger.value===d.id, disabled=source&&!online(d.id);
+    const label=source?`<span class="choice-icon">${icon(d.icon)}</span>
+      <span class="choice-name"><span class="choice-title">${d.name}</span>${d.id==="usb"?'<span class="choice-default">系统默认</span>':""}</span>
+      <span class="choice-meta">${disabled?"已断开":d.type+" · "+d.rate+" kHz"}</span>`:d.name;
+    return `<div class="choice" id="${menu.id}-${d.id}" role="option" data-id="${d.id}"
+      aria-selected="${chosen}" aria-disabled="${disabled}">${label}${icon("tick","choice-mark")}</div>`;
+  }).join("");
+  const items=[...menu.querySelectorAll('[aria-disabled="false"]')];
+  if(!items.length) {menu.replaceChildren();return}
+  const index=Math.max(0,items.findIndex(item=>item.dataset.id===trigger.value));
+  picker={trigger,menu,items,index};
+  trigger.focus({preventScroll:true});
+  trigger.setAttribute("aria-expanded","true");
+  menu.classList.toggle("keyboard",keyboard);
+  menu.inert=false;
+  menu.hidden=false;
+  menu.scrollTop=0;
+  positionPicker();
+  if(picker?.menu===menu)menu.classList.add("visible");
+}
+function choose(item){
+  if(!picker||!picker.items.includes(item)) return;
+  const {trigger}=picker,id=item.dataset.id;
+  closePicker();
+  if(trigger===doc("scenario")) preset(id);
+  else if(!activeScene() && online(id) && id!==state.source) {
+    manual(); state.source=id; state.selected.delete(id); render();
+  }
+  trigger.focus({preventScroll:true});
+}
+for(const trigger of [doc("pick"),doc("scenario")]){
+  const menu=doc(trigger.getAttribute("aria-controls"));
+  trigger.onclick=()=>picker?.trigger===trigger?closePicker():openPicker(trigger,trigger.matches(":focus-visible"));
+  trigger.onkeydown=e=>{
+    const open=picker?.trigger===trigger;
+    if(e.key==="Tab"){closePicker();return}
+    if(e.key==="Escape"||(e.key==="F4"&&open)||(e.altKey&&e.key==="ArrowUp")){
+      if(open){e.preventDefault();closePicker()}
+      return;
+    }
+    if(e.key==="Enter"||e.key===" "){
+      e.preventDefault();
+      if(e.repeat) return;
+      if(open) choose(picker.items[picker.index]); else openPicker(trigger,true);
+      return;
+    }
+    if(!["ArrowDown","ArrowUp","Home","End","F4"].includes(e.key)) return;
+    e.preventDefault();
+    if(!open) openPicker(trigger,true);
+    if(!picker) return;
+    const {index,items}=picker;
+    let next=index;
+    if(e.key==="Home") next=0;
+    else if(e.key==="End") next=items.length-1;
+    else if(open && !e.altKey) next=index+(e.key==="ArrowDown"?1:-1);
+    focusChoice(Math.max(0,Math.min(items.length-1,next)),true);
+  };
+  menu.onmousedown=e=>e.preventDefault();
+  menu.onpointermove=e=>{
+    if(!picker||picker.menu!==menu||e.pointerType==="touch") return;
+    const index=picker.items.indexOf(e.target.closest('[role=option]'));
+    if(index!==-1 && (picker.index!==index || menu.classList.contains("keyboard"))) focusChoice(index,false,false);
+  };
+  menu.onclick=e=>choose(e.target.closest('[role=option]'));
+}
+function dismissOutside(e) {
+  if(picker && !picker.trigger.contains(e.target) && !picker.menu.contains(e.target)) closePicker();
+}
+document.addEventListener("pointerdown",dismissOutside,true);
+document.addEventListener("focusin",dismissOutside);
+window.addEventListener("blur",closePicker);
+window.addEventListener("resize",positionPicker);
+window.addEventListener("scroll",positionPicker,{passive:true});
+function showSceneName(value){
+  doc("scenario").value=value;
+  doc("scene-name").textContent=sceneNames[value]??"手动操作";
+}
+function preset(value) {
+  clearTimeout(ticket);
+  state = {source:"usb", selected:new Set(["card","desk"]), phase:"run", missing:new Set(),
+    silent:false, empty:false, mode:state?.mode ?? "auto", activeMode:state?.mode ?? "auto",
+    levels:{usb:100,card:100,desk:72,bt:60,screen:80}, previous:{}, minimized:false, exited:false};
+  if(value === "first" || value === "empty") {
+    state.selected.clear();
+    state.phase="idle";
+    for(const item of devices) state.levels[item.id]=100;
+    state.empty = value === "empty";
+  }
+  if(value === "partial") state.missing.add("desk");
+  if(value === "lost") state.missing.add("usb");
+  state.silent = value === "silent";
+  showSceneName(value);
+  render();
+}
+function manual() { showSceneName("manual"); }
+function halt() {
+  clearTimeout(ticket);
+  state.phase = "idle";
+  state.silent = false;
+}
+function available() {return [...state.selected].filter(online)}
+function renderSource() {
+  const item=byId(state.source), locked=activeScene(), connected=online(item.id);
+  const title=state.empty?"未发现播放设备":item.name;
+  let info=state.empty?"请先连接播放设备":connected ?
+    `${item.type} · ${item.rate} kHz${item.id==="usb"?" · 系统默认":""}` : "已断开，等待原设备";
+  const lit=connected && isStarted() && available().length && !state.silent;
+  const meter=Array.from({length:22},(_,n)=>`<i class="${lit && n<15?'lit':''}"></i>`).join("");
+  doc("notice").textContent=state.empty ? "" : !connected ? "重连后恢复原设备" :
+    locked ? "停止后可切换来源" : "会转发此设备上所有应用的声音";
+  const pick=doc("pick");
+  pick.disabled=locked||state.empty;
+  pick.value=item.id;
+  pick.title=locked?"先停止转发，再更换声音来源":state.empty?"请先连接播放设备":"";
+  pick.innerHTML=`<span class="select-source">
+      <span class="source-icon">${icon(item.icon)}</span>
+      <span class="who"><span class="name" id="source-name">${title}</span><span class="subline">${info}</span></span>
+    </span>
+    <span class="source-aux">
+      ${!state.empty?`<span aria-hidden="true" class="meter">${meter}</span>`:""}
+      ${locked?icon("lock"):icon("chevron","chevron")}
+    </span>`;
+}
+function controls(d) {
+  const v=state.levels[d.id], label=v?"静音":"取消静音";
+  return `<div class="gain">
+    <button id="mute-${d.id}" data-mute="${d.id}" title="${label}" aria-label="${d.name}${label}" aria-pressed="${v===0}">${icon(v?'speaker':'mute')}</button>
+    <input id="level-${d.id}" aria-label="${d.name}转发音量" aria-valuetext="${v}%" type="range" min="0" max="100" value="${v}" style="--fill:${v}%" data-level="${d.id}">
+    <output for="level-${d.id}">${v}%</output>
+  </div>`;
+}
+function target(d) {
+  const checked=isSelected(d.id), gone=!online(d.id), running=isStarted() && checked;
+  let spec=`${d.type} · ${d.rate} kHz`, action="",sub=spec;
+  if(gone){
+    sub=`<span class="issue">${checked && activeScene()?'等待重新连接':'已断开'}</span>`;
+    action=`<button id="retry-${d.id}" class="secondary" data-retry="${d.id}">重试</button>`;
+  }else if(checked){
+    if(running){
+      const waiting=state.silent || !online(state.source);
+      const label=waiting?(state.silent?"等待声音":"等待来源"):state.levels[d.id]?"转发中":"已静音";
+      sub=`<span class="${waiting?"":"on"}">${label}</span><span aria-hidden="true">·</span> ${d.rate} kHz`;
+    }
+    if(state.phase==="starting") sub="正在连接…";
+    action=controls(d);
+  }else if(d.id==="bt") action='<span class="minor">延迟可能较高</span>';
+  return `<div class="line-row ${checked?"selected":""}" data-device="${d.id}">
+    <input id="select-${d.id}" class="check" aria-label="${d.name}" aria-describedby="sub-${d.id}" type="checkbox" ${checked?"checked":""}>
+    <span class="device">${icon(d.icon)}</span>
+    <div class="who"><span class="name" title="${d.name} · ${spec}">${d.name}</span><span class="subline" id="sub-${d.id}">${sub}</span></div>
+    ${action}
+  </div>`;
+}
+function renderList() {
+  doc("count").textContent=`已选 ${state.selected.size} 台`;
+  doc("list").innerHTML=state.empty?`<div class="empty">${icon("speaker")}<p>连接耳机、音箱或采集卡后，刷新设备列表。</p><button class="secondary" id="connect">模拟连接设备</button></div>`:
+    devices.filter(d=>d.id!==state.source).map(target).join("");
+}
+function renderFoot() {
+  const n=available().length, total=state.selected.size, ready=online(state.source);
+  let label=n?"已就绪":"请选择输出设备",mark=n?"ok":"info",warn=false;
+  let info=n?"来源设备仍会正常播放":"可同时选择多台设备";
+  let hint="选择来源和输出后，按「开始转发」。";
+  if(state.empty) { label="未找到可用设备";info="请连接至少两台播放设备";hint="点击「模拟连接设备」体验首次使用。"; }
+  else if(!ready || (total&&!n)) {
+    warn=true;mark="info";
+    label=!ready?"等待来源设备":"等待输出设备";info=activeScene()?"原设备重连后自动恢复":"请更换设备或刷新列表";
+    hint="点击「刷新设备」模拟原设备重新连接。";
+  }else if(state.phase==="starting") {label="正在启动…";info="正在准备音频设备"}
+  else if(isStarted()){
+    warn=n!==total;mark=warn?"info":"pulse";
+    label=state.silent?"等待声音":warn?`正在转发 ${n} / ${total}`:`正在转发到 ${n} 台设备`;
+    info=state.silent?"来源恢复播放后继续":warn?"部分设备已断开，其他路继续播放":`${modes[state.activeMode]} · 来源设备正常播放`;
+    hint=state.silent?"切换至「正在转发」预览声音恢复。":warn?"点击断开设备的「重试」模拟重新接入。":"试着增减输出设备，或切换到「单路掉线」查看其他输出。";
+  }
+  doc("status").className="status"+(warn?" warn":"");
+  doc("status").innerHTML=`<strong>${icon(mark)}${label}</strong><p class="caption">${info}</p>`;
+  doc("toggle").disabled=!activeScene()&&(!n||!ready);
+  doc("toggle").innerHTML=icon(activeScene()?"stop":"play")+(state.phase==="starting"?"取消启动":isStarted()?"停止转发":"开始转发");
+  doc("hint").textContent=hint;
+}
+function render() {
+  closePicker();
+  const previous=document.activeElement?.id;
+  const scroll=doc("list").scrollTop;
+  renderSource();renderList();renderFoot();
+  doc("list").scrollTop=scroll;
+  doc("resume").hidden=!(state.minimized||state.exited);
+  doc("window").hidden=!doc("resume").hidden;
+  if(!doc("resume").hidden){
+    doc("resume").innerHTML=`${icon("logo","logo")}<h2>${state.exited?"已退出 AudioRepeater":"已最小化到托盘"}</h2>
+      <p class="caption">${state.exited?"重新打开后保留上次选择，转发默认关闭。":doc("status").querySelector("strong").textContent}</p>
+      <div class="centered">${!state.exited&&activeScene()?'<button class="secondary" id="trayStop">停止转发</button>':""}
+        <button class="primary" id="restore">${state.exited?"重新打开":"显示主窗口"}</button>
+        ${!state.exited?'<button class="secondary" id="trayExit">退出</button>':""}</div>`;
+    doc("hint").textContent="原型演示托盘和退出行为，不改变实际系统状态。";
+  }
+  if(previous && doc(previous)) doc(previous).focus({preventScroll:true});
+}
+
+function toggleRun(){
+  if(activeScene()){halt();manual();render();return}
+  if(!online(state.source)||!available().length) return;
+  manual();state.phase="starting";state.activeMode=state.mode;
+  render();
+  ticket=setTimeout(()=>{state.phase="run";render()},400);
+}
+function refresh(){
+  clearTimeout(refreshing);
+  manual();state.empty=false;state.missing.clear();
+  render();
+  doc("refresh").querySelector("span").textContent="已刷新";
+  refreshing=setTimeout(()=>{doc("refresh").querySelector("span").textContent="刷新设备"},900);
+}
+function updateGain(id,value){
+  if(value===0 && state.levels[id]) state.previous[id]=state.levels[id];
+  state.levels[id]=value;
+  const level=doc("level-"+id),button=doc("mute-"+id);
+  level.style.setProperty("--fill",value+"%");level.value=value;
+  level.setAttribute("aria-valuetext",value+"%");
+  level.nextElementSibling.value=value+"%";
+  const title=value?"静音":"取消静音";
+  button.innerHTML=icon(value?"speaker":"mute");button.title=title;
+  button.setAttribute("aria-label",byId(id).name+title);
+  button.setAttribute("aria-pressed",value===0);
+  if(isStarted() && online(state.source) && !state.silent)
+    doc("sub-"+id).querySelector(".on").textContent=value?"转发中":"已静音";
+}
+doc("list").addEventListener("click",e=>{
+  if(e.target.closest("#connect")){refresh();return}
+  const row=e.target.closest("[data-device]");
+  if(!row)return;
+  const id=row.dataset.device;
+  if(e.target.closest("[data-retry]")) {
+    manual();state.missing.delete(id);render();doc("select-"+id).focus({preventScroll:true});return;
+  }
+  if(e.target.closest("[data-mute]")){
+    updateGain(id,state.levels[id]?0:(state.previous[id]||100));return;
+  }
+  if(!e.target.closest(".gain,input,button")) row.querySelector(".check").click();
+});
+doc("list").addEventListener("change",e=>{
+  if(!e.target.classList.contains("check"))return;
+  const id=e.target.closest("[data-device]").dataset.device;
+  if(e.target.checked) state.selected.add(id); else state.selected.delete(id);
+  if(!state.selected.size) halt();
+  manual();render();
+  if(e.isTrusted && e.target.matches(":focus-visible"))doc("select-"+id)?.focus({preventScroll:true});
+});
+doc("list").addEventListener("input",e=>{
+  const id=e.target.dataset.level;
+  if(id) updateGain(id,+e.target.value);
+});
+doc("refresh").onclick=refresh;
+doc("toggle").onclick=toggleRun;
+doc("config").onclick=()=>{
+  const panel=doc("settings"), source=byId(state.source);
+  panel.querySelector('[value="'+state.mode+'"]').checked=true;
+  const lines=[...state.selected].map(id=>{
+    const d=byId(id);
+    return `${d.name} · ${!online(id)?"设备已断开，请检查连接":d.type+" · "+d.rate+" kHz"}`;
+  });
+  doc("details").innerHTML=`<strong>设备详情 · 模拟数据</strong><br>${state.empty?"暂无设备":source.name+" · "+(online(source.id)?source.rate+" kHz":"已断开")}<br>${lines.join("<br>")||"未选择输出设备"}`;
+  panel.returnValue="cancel";panel.showModal();
+};
+doc("settings").onclose=()=>{
+  if(doc("settings").returnValue==="save"){
+    state.mode=doc("settings").querySelector("input:checked").value;
+    doc("hint").textContent=`已选择「${modes[state.mode]}」，下次开始转发时生效。`;
+  }
+  doc("config").focus({preventScroll:true});
+};
+doc("theme").onclick=()=>{
+  const dark=document.documentElement.dataset.theme!=="dark";
+  document.documentElement.dataset.theme=dark?"dark":"light";
+  const label=dark?"切换浅色外观":"切换深色外观";
+  doc("theme").title=label;doc("theme").setAttribute("aria-label",label);
+  doc("theme").innerHTML=icon(dark?"sun":"moon");
+};
+function hideWindow(exit) {
+  if(exit) halt();
+  state.exited=exit;state.minimized=!exit;manual();render();doc("restore").focus({preventScroll:true});
+}
+doc("exit").onclick=()=>hideWindow(true);
+doc("minimize").onclick=()=>hideWindow(false);
+doc("resume").onclick=e=>{
+  if(e.target.id==="trayStop"){halt();render();doc("restore").focus();return}
+  if(e.target.id==="trayExit"){hideWindow(true);return}
+  if(e.target.id==="restore"){state.minimized=false;state.exited=false;render();doc("config").focus({preventScroll:true})}
+};
+if(location.hash==="#choose-source"){
+  preset("first");doc("theme").click();openPicker(doc("pick"));
+}else preset("running");
+</script>
+</body>
+</html>

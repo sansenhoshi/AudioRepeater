@@ -1,62 +1,111 @@
-cmake_minimum_required(VERSION 4.0)
-project(AudioRepeater)
-
+cmake_minimum_required(VERSION 3.25)
+project(AudioRepeater VERSION 2.0.1 LANGUAGES CXX)
+if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+    message(FATAL_ERROR "AudioRepeater requires Windows x64 and MSVC.")
+endif()
+enable_language(RC)
+# Some localized MSVC toolsets emit UTF-8 while CMake's initial probe decodes
+# the string using the OEM code page. Re-read the prefix as UTF-8 only when a
+# valid, localized probe is available; otherwise retain CMake's normal detection.
+if(CMAKE_GENERATOR MATCHES "Ninja" AND CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    set(_probe "${CMAKE_BINARY_DIR}/CMakeFiles/ShowIncludes")
+    if(EXISTS "${_probe}/main.c" AND NOT CMAKE_CXX_CL_SHOWINCLUDES_PREFIX MATCHES "^Note:")
+        execute_process(COMMAND "${CMAKE_CXX_COMPILER}" /nologo /c /showIncludes main.c
+            WORKING_DIRECTORY "${_probe}" OUTPUT_VARIABLE _includes ERROR_VARIABLE _err
+            RESULT_VARIABLE _status ENCODING UTF-8)
+        if(_status EQUAL 0 AND _includes MATCHES "(^|\n)(注意: +包含文件: +)[A-Za-z]:")
+            set(CMAKE_CL_SHOWINCLUDES_PREFIX "${CMAKE_MATCH_2}")
+        endif()
+    endif()
+endif()
+include(CTest)
 set(CMAKE_CXX_STANDARD 20)
-set(CMAKE_AUTOMOC ON)
-set(CMAKE_AUTORCC ON)
-set(CMAKE_AUTOUIC ON)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+if(CMAKE_CONFIGURATION_TYPES)
+    string(APPEND CMAKE_RUNTIME_OUTPUT_DIRECTORY "/$<CONFIG>")
+endif()
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+add_compile_definitions(UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN WINVER=0x0A00 _WIN32_WINNT=0x0A00)
+add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/W4;/permissive-;/utf-8;/Zc:__cplusplus;/EHsc>")
 
-set(CMAKE_PREFIX_PATH "C:/Qt/6.9.3/msvc2022_64")
-
-find_package(Qt6 COMPONENTS
-        Core
-        Gui
-        Widgets
-        REQUIRED)
-
-qt_add_resources(RESOURCE_FILES ${CMAKE_SOURCE_DIR}/src/resources.qrc)
-
-add_executable(AudioRepeater WIN32
-        src/main.cpp
-        src/MainWindow.cpp
-        src/MainWindow.h
-        src/AudioEngine.cpp
-        src/AudioEngine.h
-        ${RESOURCE_FILES}
-        resources/app.rc # 添加资源文件
-)
-
-target_link_libraries(AudioRepeater
-        Qt::Core
-        Qt::Gui
-        Qt::Widgets
-)
-
-if (WIN32 AND NOT DEFINED CMAKE_TOOLCHAIN_FILE)
-    set(DEBUG_SUFFIX)
-    if (MSVC AND CMAKE_BUILD_TYPE MATCHES "Debug")
-        set(DEBUG_SUFFIX "d")
-    endif ()
-    set(QT_INSTALL_PATH "${CMAKE_PREFIX_PATH}")
-    if (NOT EXISTS "${QT_INSTALL_PATH}/bin")
-        set(QT_INSTALL_PATH "${QT_INSTALL_PATH}/..")
-        if (NOT EXISTS "${QT_INSTALL_PATH}/bin")
-            set(QT_INSTALL_PATH "${QT_INSTALL_PATH}/..")
-        endif ()
-    endif ()
-    if (EXISTS "${QT_INSTALL_PATH}/plugins/platforms/qwindows${DEBUG_SUFFIX}.dll")
-        add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E make_directory
-                "$<TARGET_FILE_DIR:${PROJECT_NAME}>/plugins/platforms/")
-        add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E copy
-                "${QT_INSTALL_PATH}/plugins/platforms/qwindows${DEBUG_SUFFIX}.dll"
-                "$<TARGET_FILE_DIR:${PROJECT_NAME}>/plugins/platforms/")
-    endif ()
-    foreach (QT_LIB Core Gui Widgets)
-        add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E copy
-                "${QT_INSTALL_PATH}/bin/Qt6${QT_LIB}${DEBUG_SUFFIX}.dll"
-                "$<TARGET_FILE_DIR:${PROJECT_NAME}>")
-    endforeach (QT_LIB)
-endif ()
+option(AUDIOREPEATER_UI "Build the Qt desktop application" ON)
+if(AUDIOREPEATER_UI)
+    find_package(Qt6 6.8 REQUIRED COMPONENTS Widgets Svg)
+    get_target_property(_qt_bin Qt6::qmake IMPORTED_LOCATION)
+    get_filename_component(_qt_bin "${_qt_bin}" DIRECTORY)
+endif()
+set(FFMPEG_BIN "${_qt_bin}" CACHE PATH "Folder with FFmpeg 7.x avutil-59.dll and swresample-5.dll")
+set(_ffmpeg_libs "${FFMPEG_BIN}/avutil-59.dll" "${FFMPEG_BIN}/swresample-5.dll")
+foreach(dll IN LISTS _ffmpeg_libs)
+    if(NOT EXISTS "${dll}")
+        message(FATAL_ERROR "FFmpeg 7.x shared DLL missing: ${dll}. Set FFMPEG_BIN to the x64 runtime folder.")
+    endif()
+endforeach()
+add_custom_target(audio_runtime ALL
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_ffmpeg_libs} "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
+    VERBATIM)
+add_library(audio_core STATIC src/audio/Format.cpp src/audio/Resampler.cpp src/audio/Pipeline.cpp)
+target_include_directories(audio_core PUBLIC src)
+add_library(audio_engine STATIC src/AudioEngine.cpp src/audio/Wasapi.cpp)
+target_link_libraries(audio_engine PUBLIC audio_core PRIVATE ole32 uuid avrt propsys)
+if(AUDIOREPEATER_UI)
+    add_library(desktop STATIC src/MainWindow.cpp src/ui/Controls.cpp src/ui/Appearance.cpp src/ui/Settings.cpp)
+    target_compile_definitions(desktop PUBLIC AUDIOREPEATER_VERSION="${PROJECT_VERSION}")
+    target_link_libraries(desktop PUBLIC audio_engine Qt6::Widgets Qt6::Svg PRIVATE dwmapi)
+    add_executable(AudioRepeater WIN32 src/main.cpp resources/app.rc)
+    target_include_directories(AudioRepeater PRIVATE resources)
+    target_link_libraries(AudioRepeater PRIVATE desktop)
+    add_dependencies(AudioRepeater audio_runtime)
+    install(TARGETS AudioRepeater RUNTIME DESTINATION .)
+    install(FILES ${_ffmpeg_libs} DESTINATION .)
+    install(FILES resources/使用说明.txt DESTINATION .)
+    install(DIRECTORY resources/licenses DESTINATION .)
+    install(FILES "${_qt_bin}/../translations/qtbase_zh_CN.qm" DESTINATION translations OPTIONAL)
+    set_source_files_properties(resources/app.rc PROPERTIES
+        OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resources/favicon.ico")
+    install(CODE "set(QT_DEPLOY_BIN_DIR .)")
+    qt_generate_deploy_app_script(TARGET AudioRepeater OUTPUT_SCRIPT deploy_app
+        NO_TRANSLATIONS NO_COMPILER_RUNTIME
+        DEPLOY_TOOL_OPTIONS --no-opengl-sw --no-system-d3d-compiler --no-system-dxc-compiler
+        --no-quick-import --skip-plugin-types generic,iconengines,styles,imageformats)
+    install(SCRIPT ${deploy_app})
+    # A matching Visual C++ redistributable is present in the build tools.
+    # Ship only the DLLs used by the Qt and desktop binaries, app-local.
+    file(TO_CMAKE_PATH "$ENV{VCToolsRedistDir}" _redist)
+    if(_redist)
+        file(GLOB _crt LIST_DIRECTORIES TRUE "${_redist}/x64/Microsoft.VC*.CRT")
+        foreach(runtime IN ITEMS msvcp140 msvcp140_1 msvcp140_2 vcruntime140 vcruntime140_1)
+            if(EXISTS "${_crt}/${runtime}.dll")
+                install(FILES "${_crt}/${runtime}.dll" DESTINATION . CONFIGURATIONS Release RelWithDebInfo)
+            endif()
+        endforeach()
+    endif()
+endif()
+if(BUILD_TESTING)
+    add_executable(route_tests tests/RouteTests.cpp)
+    target_link_libraries(route_tests PRIVATE audio_core)
+    add_dependencies(route_tests audio_runtime)
+    add_test(NAME audio_pipeline COMMAND route_tests)
+    add_executable(soak_tests tests/SoakTests.cpp)
+    target_link_libraries(soak_tests PRIVATE audio_core psapi avrt)
+    add_dependencies(soak_tests audio_runtime)
+    add_executable(endpoint_tests tests/EndpointTests.cpp)
+    target_link_libraries(endpoint_tests PRIVATE audio_engine psapi)
+    add_dependencies(endpoint_tests audio_runtime)
+    add_test(NAME route_control COMMAND endpoint_tests --model)
+    if(AUDIOREPEATER_UI)
+        find_package(Qt6 6.8 REQUIRED COMPONENTS Test)
+        add_executable(ui_tests tests/UiTests.cpp)
+        add_executable(live_checks tests/LiveChecks.cpp)
+        target_link_libraries(live_checks PRIVATE desktop psapi)
+        add_dependencies(live_checks audio_runtime)
+        target_link_libraries(ui_tests PRIVATE desktop Qt6::Test)
+        add_dependencies(ui_tests audio_runtime)
+        add_test(NAME desktop_interactions COMMAND ui_tests -platform offscreen)
+        set_tests_properties(desktop_interactions PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_qt_bin};QT_PLUGIN_PATH=set:${_qt_bin}/../plugins")
+    endif()
+endif()

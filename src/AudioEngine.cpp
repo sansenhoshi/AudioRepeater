@@ -1,381 +1,384 @@
 #include "AudioEngine.h"
+#include "audio/Wasapi.h"
 
-#include <Mmdeviceapi.h>
-#include <Audioclient.h>
-#include <Functiondiscoverykeys_devpkey.h>
-#include <atlbase.h>
-#include <avrt.h>            // AvSetMmThreadCharacteristics
-#include <iostream>
-#include <thread>
 #include <algorithm>
+#include <mutex>
+#include <set>
+#include <thread>
+#include <utility>
 
-#pragma comment(lib, "Avrt.lib")
-
-using Microsoft::WRL::ComPtr;
-
-AudioEngine::AudioEngine() {
-    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    mixFormat = nullptr;
-    running = false;
+namespace ar {
+void Plan::normalize() {
+    outputs.erase(source);
+    outputs.erase(Id{});
+    for (auto& [id, volume] : outputs) {
+        volume = std::clamp(volume, 0, 100);
+    }
+    if (!enabled()) {
+        source.clear();
+        outputs.clear();
+    }
 }
 
-AudioEngine::~AudioEngine() {
-    stopCopy();
-    if (mixFormat) {
-        CoTaskMemFree(mixFormat);
-        mixFormat = nullptr;
-    }
-    CoUninitialize();
-}
-
-DeviceNames AudioEngine::listDeviceNames() {
-    DeviceNames names;
-    ComPtr<IMMDeviceEnumerator> enumerator;
-    HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator));
-    if (FAILED(hr)) return names;
-
-    // 输出设备（render） —— 既是播放目标，也可以作为 loopback 源
-    ComPtr<IMMDeviceCollection> collection;
-    if (SUCCEEDED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &collection))) {
-        UINT count = 0;
-        collection->GetCount(&count);
-        for (UINT i = 0; i < count; ++i) {
-            ComPtr<IMMDevice> dev;
-            collection->Item(i, &dev);
-            ComPtr<IPropertyStore> props;
-            if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, &props))) {
-                PROPVARIANT varName;
-                PropVariantInit(&varName);
-                if (SUCCEEDED(props->GetValue(PKEY_Device_FriendlyName, &varName))) {
-                    names.outputs.push_back(std::wstring(varName.pwszVal));
-                    // 同时把 render 设备也作为 loopback 源暴露（UI 层用来选择要捕获的播放设备）
-                    names.loopbackSources.push_back(std::wstring(varName.pwszVal));
-                }
-                PropVariantClear(&varName);
-            }
+namespace {
+using win::Worker;
+constexpr Tick retryDelay[] = {600 * ms, 2000 * ms, 5000 * ms};
+struct Slot {
+    std::unique_ptr<Worker> worker;
+    Line line;
+    Tick retryAt = 0, openedAt = 0;
+    unsigned attempts = 0;
+    void failed(Failure failure, Tick now) {
+        if (openedAt && now - openedAt > 10000 * ms) {
+            attempts = 0;
         }
+        openedAt = 0;
+        line.phase = Phase::Failed;
+        line.failure = std::move(failure);
+        retryAt = attempts < std::size(retryDelay) ? now + retryDelay[attempts++] : 0;
+        line.retries = attempts;
     }
-
-    // 物理输入设备（capture）
-    collection.Reset();
-    if (SUCCEEDED(enumerator->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, &collection))) {
-        UINT count = 0;
-        collection->GetCount(&count);
-        for (UINT i = 0; i < count; ++i) {
-            ComPtr<IMMDevice> dev;
-            collection->Item(i, &dev);
-            ComPtr<IPropertyStore> props;
-            if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, &props))) {
-                PROPVARIANT varName;
-                PropVariantInit(&varName);
-                if (SUCCEEDED(props->GetValue(PKEY_Device_FriendlyName, &varName))) {
-                    names.inputs.push_back(std::wstring(varName.pwszVal));
-                }
-                PropVariantClear(&varName);
-            }
-        }
+    bool permitted(Tick now) const {
+        return worker || line.phase != Phase::Failed || (retryAt && retryAt <= now);
     }
+};
+struct Commands {
+    Plan plan;
+    bool refresh = true, suspended = false, reset = false;
+    std::set<Id> retry;
+};
+} // namespace
+struct AudioEngine::Impl {
+    std::shared_ptr<win::Notification> events = std::make_shared<win::Notification>();
+    std::function<void()> notify;
+    mutable std::mutex mutex;
+    Snapshot saved;
+    Commands request;
+    bool exiting = false;
+    std::thread controller;
 
-    return names;
-}
+    // Only the controller touches the following routing state.
+    Plan plan;
+    std::map<Id, Slot> outputs;
+    Slot source;
+    std::vector<std::unique_ptr<Worker>> retiring;
+    win::Feeds published;
+    Snapshot view;
+    Tick rescanAt = 0;
+    bool paused = false;
 
-bool AudioEngine::startCopy(const std::vector<std::wstring>& inputNames, const std::wstring& outputName,const DWORD bufferMs) {
-    if (inputNames.empty()) return false;
-
-    std::lock_guard<std::mutex> lock(audioMutex);
-
-    // 初始化枚举器
-    ComPtr<IMMDeviceEnumerator> enumerator;
-    HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator));
-    if (FAILED(hr)) return false;
-
-    // 找到目标输出设备
-    ComPtr<IMMDeviceCollection> collection;
-    hr = enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &collection);
-
-    if (FAILED(hr)) return false;
-    UINT count = 0; collection->GetCount(&count);
-
-    ComPtr<IMMDevice> outDev;
-    for (UINT i = 0; i < count; ++i) {
-        ComPtr<IMMDevice> dev;
-        collection->Item(i, &dev);
-        ComPtr<IPropertyStore> props;
-        if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, &props))) {
-            PROPVARIANT varName; PropVariantInit(&varName);
-            if (SUCCEEDED(props->GetValue(PKEY_Device_FriendlyName, &varName))) {
-                if (outputName == std::wstring(varName.pwszVal)) outDev = dev;
-            }
-            PropVariantClear(&varName);
-        }
+    explicit Impl(std::function<void()> callback) : notify(std::move(callback)) {
+        controller = std::thread([this] { run(); });
     }
-    if (!outDev) return false;
-
-    // 激活输出客户端
-    hr = outDev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &outputClient);
-    if (FAILED(hr)) return false;
-
-    // 获取 output 的 mix format（后续作为 render 的格式）
-    hr = outputClient->GetMixFormat(&mixFormat);
-    if (FAILED(hr) || !mixFormat) return false;
-
-    // 为演示简化：选择第一个 inputNames 中的源作为 loopback 捕获（当前代码仅支持单个 loopback 源的实际捕获）
-    // UI 已经允许多选来源并屏蔽输出候选；如果需要多源捕获与混音，这里需扩展为对每个 inputNames 激活独立 loopback client 并做混音逻辑
-    std::wstring firstInputName = inputNames[0];
-
-    // 在 render 列表中查找与 firstInputName 对应的设备，然后在该设备上 Activate IAudioClient 并 Initialize 为 loopback
-    collection.Reset();
-    hr = enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &collection);
-    if (FAILED(hr)) return false;
-    UINT renderCount = 0; collection->GetCount(&renderCount);
-    ComPtr<IMMDevice> loopbackDev;
-    for (UINT i = 0; i < renderCount; ++i) {
-        ComPtr<IMMDevice> dev;
-        collection->Item(i, &dev);
-        ComPtr<IPropertyStore> props;
-        if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, &props))) {
-            PROPVARIANT varName; PropVariantInit(&varName);
-            if (SUCCEEDED(props->GetValue(PKEY_Device_FriendlyName, &varName))) {
-                if (firstInputName == std::wstring(varName.pwszVal)) {
-                    loopbackDev = dev;
-                }
-            }
-            PropVariantClear(&varName);
-        }
-    }
-    if (!loopbackDev) return false;
-
-    ComPtr<IAudioClient> inputClient;
-    hr = loopbackDev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &inputClient);
-    if (FAILED(hr)) return false;
-
-    // 同步采样率/格式（若无法同步则继续，但 mixFormat 已取自 output）
-    syncSampleRate(inputClient, outputClient);
-
-    // 获取 buffer size（使用一个合理的 buffer duration，比如 bufferMs）
-    REFERENCE_TIME hnsBufferDuration = 10000 * bufferMs; // ms -> 100-ns units; 可调整
-    UINT32 bufferFrameCount = 0;
-
-    // 初始化输出 client （共享模式 + event callback）
-    hr = outputClient->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, hnsBufferDuration, 0, mixFormat, nullptr);
-    if (FAILED(hr)) return false;
-    hr = outputClient->GetService(IID_PPV_ARGS(&renderClient));
-    if (FAILED(hr)) return false;
-    hr = outputClient->GetBufferSize(&bufferFrameCount);
-    if (FAILED(hr)) return false;
-
-    // 初始化输入 client （loopback + event callback）
-    hr = inputClient->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK, hnsBufferDuration, 0, mixFormat, nullptr);
-    if (FAILED(hr)) return false;
-    hr = inputClient->GetService(IID_PPV_ARGS(&captureClient));
-    if (FAILED(hr)) return false;
-
-    // 为输入注册事件（当捕获可读时被触发）
-    if (captureEvent) { CloseHandle(captureEvent); captureEvent = nullptr; }
-    captureEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
-    if (!captureEvent) return false;
-    hr = inputClient->SetEventHandle(captureEvent);
-    if (FAILED(hr)) return false;
-
-    // 为输出也注册事件（可选）
-    if (renderEvent) { CloseHandle(renderEvent); renderEvent = nullptr; }
-    renderEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
-    if (!renderEvent) return false;
-    hr = outputClient->SetEventHandle(renderEvent);
-    if (FAILED(hr)) {
-        // 若不支持则继续（不是致命）
-    }
-
-    // 保存 client 引用并开始线程
-    inputClients.clear();
-    inputClients.push_back(inputClient);
-    this->outputClient = outputClient;
-    running = true;
-
-    // 启动工作线程
-    captureThread = std::thread(&AudioEngine::captureLoop, this);
-
-    return true;
-}
-
-void AudioEngine::stopCopy() {
-    {
-        std::lock_guard<std::mutex> lock(audioMutex);
-        running = false;
-    }
-
-    if (captureThread.joinable()) {
-        if (captureEvent) SetEvent(captureEvent);
-        captureThread.join();
-    }
-
-    std::lock_guard<std::mutex> lock(audioMutex);
-    // 停止并释放
-    if (inputClients.size() > 0) {
-        for (auto &c : inputClients) {
-            if (c) {
-                c->Stop();
-            }
-        }
-        inputClients.clear();
-    }
-    if (outputClient) {
-        outputClient->Stop();
-        renderClient.Reset();
-        outputClient.Reset();
-    }
-    captureClient.Reset();
-
-    if (captureEvent) { CloseHandle(captureEvent); captureEvent = nullptr; }
-    if (renderEvent) { CloseHandle(renderEvent); renderEvent = nullptr; }
-}
-
-void AudioEngine::captureLoop() {
-    // 快速检查
-    if (inputClients.empty() || !renderClient || !captureClient || !outputClient) return;
-
-    // 提升线程优先级（MMCSS）
-    DWORD mmcssTaskIndex = 0;
-    HANDLE mmHandle = nullptr;
-    mmHandle = AvSetMmThreadCharacteristicsA("Pro Audio", &mmcssTaskIndex);
-    if (!mmHandle) {
-        // 备用策略：设置线程为实时优先
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-    }
-
-    auto inClient = inputClients[0].Get();
-    HRESULT hr = inClient->Start();
-    if (FAILED(hr)) {
-        std::cerr << "Failed to start input client: " << std::hex << hr << std::endl;
-    }
-    hr = outputClient->Start();
-    if (FAILED(hr)) {
-        std::cerr << "Failed to start output client: " << std::hex << hr << std::endl;
-    }
-
-    // 获取 buffer size
-    UINT32 renderBufferFrames = 0;
-    outputClient->GetBufferSize(&renderBufferFrames);
-
-    // 主循环：等待 captureEvent（事件驱动）
-    while (true) {
+    ~Impl() {
         {
-            std::lock_guard<std::mutex> lock(audioMutex);
-            if (!running) break;
+            std::lock_guard lock(mutex);
+            exiting = true;
         }
-
-        DWORD waitResult = WaitForSingleObject(captureEvent, 2000); // 超时 2s 保守值
-        if (waitResult == WAIT_TIMEOUT) {
-            // 长时间未被唤醒，检查 running 并继续
-            continue;
-        } else if (waitResult != WAIT_OBJECT_0) {
-            // 错误，退出
-            break;
+        events->wake.send();
+        if (controller.joinable()) {
+            controller.join();
         }
-
-        // 处理所有可用包
-        UINT32 packetLength = 0;
-        hr = captureClient->GetNextPacketSize(&packetLength);
-        while (SUCCEEDED(hr) && packetLength > 0) {
-            BYTE* data = nullptr;
-            UINT32 framesAvailable = 0;
-            DWORD flags = 0;
-            hr = captureClient->GetBuffer(&data, &framesAvailable, &flags, nullptr, nullptr);
-            if (FAILED(hr)) {
-                std::cerr << "GetBuffer failed: " << std::hex << hr << std::endl;
-                break;
+    }
+    void publish() {
+        {
+            std::lock_guard lock(mutex);
+            saved = view;
+        }
+        if (notify) {
+            notify();
+        }
+    }
+    void detach(Slot& slot) {
+        if (slot.worker) {
+            slot.worker->stop();
+            retiring.push_back(std::move(slot.worker));
+        }
+    }
+    void reset(Slot& slot) {
+        detach(slot);
+        slot = Slot{};
+    }
+    void clearOutputs() {
+        for (auto& [id, slot] : outputs) {
+            detach(slot);
+        }
+        outputs.clear();
+        published.clear();
+    }
+    void teardown() {
+        reset(source);
+        clearOutputs();
+    }
+    bool present(const Id& id) const {
+        return std::any_of(view.devices.begin(), view.devices.end(),
+                           [&](const Device& d) { return d.id == id; });
+    }
+    void receive(Slot& slot, Tick now) {
+        if (!slot.worker) {
+            return;
+        }
+        slot.line = slot.worker->status();
+        slot.line.retries = slot.attempts;
+        if (slot.line.phase == Phase::Failed) {
+            auto error = slot.line.failure;
+            detach(slot);
+            slot.failed(std::move(error), now);
+            if (!rescanAt) {
+                rescanAt = now + 200 * ms;
             }
-
-            // 计算字节
-            size_t bytesPerFrame = mixFormat->nBlockAlign;
-            size_t bytesToCopy = static_cast<size_t>(framesAvailable) * bytesPerFrame;
-
-            // 获取 render 的当前填充来决定能写多少帧
-            UINT32 padding = 0;
-            outputClient->GetCurrentPadding(&padding);
-            UINT32 framesAvailableForWrite = 0;
-            if (renderBufferFrames > padding) framesAvailableForWrite = renderBufferFrames - padding;
-            else framesAvailableForWrite = 0;
-
-            UINT32 framesToWrite = std::min<UINT32>(framesAvailable, framesAvailableForWrite);
-
-            // 如果无法写入任何帧（render 缓冲已满），则选择丢弃或稍等
-            if (framesToWrite == 0) {
-                // 释放 capture buffer（避免死锁），但仍要读取并丢弃数据（防止下次事件无限增长）
-                captureClient->ReleaseBuffer(framesAvailable);
-                // 继续处理下一个包或等待
-                break;
+        } else if (slot.line.live() && !slot.openedAt) {
+            slot.openedAt = now;
+        }
+    }
+    void replaceDevices(std::vector<Device> current, Commands& command) {
+        // A volume or default-device notification must not rebuild running
+        // outputs. An actual format change invalidates just that endpoint.
+        for (const auto& dev : current) {
+            auto prev = std::find_if(view.devices.begin(), view.devices.end(),
+                                     [&](const Device& other) { return other.id == dev.id; });
+            if (prev == view.devices.end()) {
+                continue;
             }
-
-            // 获取输出缓冲
-            BYTE* outBuf = nullptr;
-            hr = renderClient->GetBuffer(framesToWrite, &outBuf);
-            if (FAILED(hr)) {
-                // 无法获得渲染缓冲，释放输入并中断
-                captureClient->ReleaseBuffer(framesAvailable);
-                break;
+            if ((dev.rate && prev->rate && dev.rate != prev->rate) ||
+                (dev.channels && prev->channels && dev.channels != prev->channels)) {
+                command.retry.insert(dev.id);
             }
-
-            // 确保不会越界：仅复制 framesToWrite * bytesPerFrame
-            size_t bytesToActuallyCopy = static_cast<size_t>(framesToWrite) * bytesPerFrame;
-
-            if (flags & AUDCLNT_BUFFERFLAGS_SILENT) {
-                // 如果输入是 silent，写零
-                memset(outBuf, 0, bytesToActuallyCopy);
+        }
+        view.devices = std::move(current);
+    }
+    void launch(Slot& slot, const Id& id, Tick now, bool capture, int gain = 0) {
+        if (slot.worker || !slot.permitted(now)) {
+            return;
+        }
+        slot.retryAt = 0;
+        try {
+            auto worker = std::make_unique<Worker>(id, events->wake);
+            if (capture) {
+                worker->startCapture();
             } else {
-                // 直接 memcpy（假设格式兼容）
-                memcpy(outBuf, data, bytesToActuallyCopy);
+                // Some drivers accept a short period but reject Start or never
+                // signal a render event. A retry only relaxes that destination.
+                const auto mode = slot.attempts ? LatencyMode::Stable : plan.mode;
+                worker->startOutput({source.line.format, source.line.period, source.line.buffer}, mode, gain);
             }
-
-            // 提交渲染缓冲
-            hr = renderClient->ReleaseBuffer(framesToWrite, 0);
-            if (FAILED(hr)) {
-                std::cerr << "ReleaseBuffer (render) failed: " << std::hex << hr << std::endl;
-            }
-
-            // 释放输入缓冲：注意参数必须是 framesConsumed 对应 input 的帧数
-            // 如果 framesToWrite < framesAvailable，我们仍然从 capture 释放全部 framesAvailable（因为我们已经消费了这些帧概念上）
-            // 为简单起见，先释放 framesAvailable（防止缓冲被卡住）。若需更精确的流对齐，可使用环形缓存存储未消费部分。
-            captureClient->ReleaseBuffer(framesAvailable);
-
-            // 继续检查是否还有包
-            hr = captureClient->GetNextPacketSize(&packetLength);
+            slot.worker = std::move(worker);
+            slot.line = {};
+            slot.line.phase = Phase::Starting;
+            slot.line.retries = slot.attempts;
+        } catch (const Failure& ex) {
+            slot.failed(ex, now);
+        } catch (...) {
+            slot.failed({"CreateWorker", E_OUTOFMEMORY}, now);
         }
-        // loop 回到等待
     }
+    void reconcile(const Commands& cmd, Tick now) {
+        if (cmd.reset || plan.generation != cmd.plan.generation || plan.source != cmd.plan.source ||
+            plan.mode != cmd.plan.mode || paused != cmd.suspended) {
+            teardown();
+        }
+        paused = cmd.suspended;
+        plan = cmd.plan;
+        view.generation = plan.generation;
+        view.suspended = paused;
+        view.source = {};
+        view.outputs.clear();
+        if (paused || !plan.enabled()) {
+            return;
+        }
 
-    // 清理
-    inClient->Stop();
-    outputClient->Stop();
-
-    if (mmHandle) AvRevertMmThreadCharacteristics(mmHandle);
-    else SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
-}
-
-auto AudioEngine::syncSampleRate(ComPtr<IAudioClient> inputClient, ComPtr<IAudioClient> outputClient) -> bool {
-    if (!inputClient || !outputClient) return false;
-
-    WAVEFORMATEX* inFormat = nullptr;
-    WAVEFORMATEX* outFormat = nullptr;
-    HRESULT hr = inputClient->GetMixFormat(&inFormat);
-    if (FAILED(hr) || !inFormat) return false;
-    hr = outputClient->GetMixFormat(&outFormat);
-    if (FAILED(hr) || !outFormat) { CoTaskMemFree(inFormat); return false; }
-
-    // 如果不等则以 input 为准（只同步采样率和 bytes/sec）
-    if (inFormat->nSamplesPerSec != outFormat->nSamplesPerSec ||
-        inFormat->wBitsPerSample != outFormat->wBitsPerSample ||
-        inFormat->nChannels != outFormat->nChannels) {
-        // 简单策略：用 input 的关键字段覆盖 output 的对应字段（注意：若格式完全不兼容，后面应该做重采样）
-        outFormat->nSamplesPerSec = inFormat->nSamplesPerSec;
-        outFormat->nAvgBytesPerSec = inFormat->nAvgBytesPerSec;
-        outFormat->nBlockAlign = inFormat->nBlockAlign;
-        outFormat->wBitsPerSample = inFormat->wBitsPerSample;
-        outFormat->nChannels = inFormat->nChannels;
+        if (!present(plan.source)) {
+            teardown();
+            view.source.phase = Phase::Offline;
+            for (const auto& [id, gain] : plan.outputs) {
+                view.outputs[id].phase = present(id) ? Phase::Idle : Phase::Offline;
+            }
+            return;
+        }
+        if (cmd.retry.contains(plan.source) || (cmd.refresh && source.line.phase == Phase::Failed)) {
+            teardown();
+        }
+        receive(source, now);
+        if (source.line.phase == Phase::Failed) {
+            clearOutputs();
+        }
+        for (auto it = outputs.begin(); it != outputs.end();) {
+            if (!plan.outputs.contains(it->first)) {
+                detach(it->second);
+                it = outputs.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        bool anyPossible = false;
+        for (const auto& [id, gain] : plan.outputs) {
+            auto& slot = outputs[id];
+            if (!present(id)) {
+                reset(slot);
+                slot.line.phase = Phase::Offline;
+            } else {
+                if (cmd.retry.contains(id) || slot.line.phase == Phase::Offline ||
+                    (cmd.refresh && slot.line.phase == Phase::Failed)) {
+                    reset(slot);
+                }
+                receive(slot, now);
+                if (slot.worker) {
+                    slot.worker->setVolume(gain);
+                }
+                if (slot.permitted(now)) {
+                    anyPossible = true;
+                }
+            }
+        }
+        if (!anyPossible) {
+            // No live or immediately startable target. Never capture in the
+            // background solely to wait for an unplugged device to return.
+            reset(source);
+            published.clear();
+        } else {
+            launch(source, plan.source, now, true);
+            if (source.worker && source.line.live()) {
+                win::Feeds feeds;
+                for (auto& [id, slot] : outputs) {
+                    if (slot.line.phase == Phase::Offline) {
+                        continue;
+                    }
+                    launch(slot, id, now, false, plan.outputs.at(id));
+                    if (slot.worker && slot.line.live()) {
+                        feeds.push_back(slot.worker->feed());
+                    }
+                }
+                if (feeds != published) {
+                    source.worker->setFeeds(feeds);
+                    published = std::move(feeds);
+                }
+            }
+        }
+        view.source = source.line;
+        for (const auto& [id, slot] : outputs) {
+            view.outputs[id] = slot.line;
+        }
     }
+    void run() noexcept {
+        try {
+            win::Apartment apartment;
+            std::unique_ptr<win::Directory> directory;
+            Tick poll = 0;
+            for (;;) {
+                Commands cmd;
+                {
+                    std::lock_guard lock(mutex);
+                    if (exiting) {
+                        break;
+                    }
+                    cmd = request;
+                    request.reset = request.refresh = false;
+                    request.retry.clear();
+                }
+                std::erase_if(retiring, [](const auto& w) { return w->exited(); });
+                auto now = monotonicNow();
+                if (events->dirty.exchange(false) && !rescanAt) {
+                    rescanAt = now + 120 * ms;
+                }
+                if (cmd.refresh || !view.listed || (rescanAt && now >= rescanAt) || (poll && now >= poll)) {
+                    rescanAt = 0;
+                    try {
+                        if (!directory) {
+                            directory = std::make_unique<win::Directory>(events);
+                        }
+                        replaceDevices(directory->list(), cmd);
+                        view.directoryError = {};
+                        view.watching = directory->watching();
+                        poll = view.watching ? 0 : now + 5000 * ms;
+                    } catch (const Failure& e) {
+                        directory.reset();
+                        view.directoryError = e;
+                        view.devices.clear();
+                        view.watching = false;
+                        poll = now + 3000 * ms;
+                    }
+                    view.listed = true;
+                }
+                reconcile(cmd, monotonicNow());
+                publish();
+                Tick next = 0;
+                auto consider = [&](Tick stamp) {
+                    if (stamp && (!next || stamp < next)) {
+                        next = stamp;
+                    }
+                };
+                consider(poll);
+                consider(rescanAt);
+                if (!paused && plan.enabled()) {
+                    consider(source.retryAt);
+                    if (!source.worker || source.line.live()) {
+                        for (auto& [id, slot] : outputs) {
+                            consider(slot.retryAt);
+                        }
+                    }
+                }
+                auto wait =
+                    next ? static_cast<DWORD>(std::clamp<Tick>((next - monotonicNow() + ms - 1) / ms, 1, 10000))
+                         : INFINITE;
+                if (WaitForSingleObject(events->wake.get(), wait) == WAIT_FAILED) {
+                    win::lastError("ControllerWait");
+                }
+            }
+        } catch (const Failure& e) {
+            view.directoryError = e;
+        } catch (...) {
+            view.directoryError = {"Controller", E_UNEXPECTED};
+        }
+        teardown();
+        retiring.clear();
+        if (view.directoryError) {
+            view.listed = true;
+            view.source = {};
+            view.outputs.clear();
+            view.devices.clear();
+            publish();
+        }
+    }
+};
 
-    if (mixFormat) CoTaskMemFree(mixFormat);
-    mixFormat = outFormat; // 使用同步后的格式（注意：outFormat 从 GetMixFormat 分配，后面由 this 释放）
-    CoTaskMemFree(inFormat);
-    return true;
+AudioEngine::AudioEngine(std::function<void()> notified) : impl_(std::make_unique<Impl>(std::move(notified))) {
 }
+AudioEngine::~AudioEngine() = default;
+void AudioEngine::apply(Plan plan) {
+    plan.normalize();
+    {
+        std::lock_guard lock(impl_->mutex);
+        impl_->request.plan = std::move(plan);
+    }
+    impl_->events->wake.send();
+}
+void AudioEngine::refresh() {
+    {
+        std::lock_guard lock(impl_->mutex);
+        impl_->request.refresh = true;
+    }
+    impl_->events->wake.send();
+}
+void AudioEngine::retry(const Id& id) {
+    {
+        std::lock_guard lock(impl_->mutex);
+        impl_->request.retry.insert(id);
+        impl_->events->dirty = true;
+    }
+    impl_->events->wake.send();
+}
+void AudioEngine::suspend(bool sleep) {
+    {
+        std::lock_guard lock(impl_->mutex);
+        auto& req = impl_->request;
+        req.suspended = sleep;
+        req.reset = true;
+        req.refresh = !sleep;
+    }
+    impl_->events->wake.send();
+}
+Snapshot AudioEngine::snapshot() const {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->saved;
+}
+} // namespace ar

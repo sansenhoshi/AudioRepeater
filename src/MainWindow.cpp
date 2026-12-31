@@ -1,211 +1,749 @@
 #include "MainWindow.h"
-#include <QPainter>
-#include <QHBoxLayout>
+
+#include <QApplication>
+#include <QCloseEvent>
+#include <QFrame>
+#include <QGraphicsOpacityEffect>
 #include <QLabel>
-#include <QGroupBox>
-#include <QComboBox>
-#include <QPushButton>
-#include <QListWidget>
-#include <QMessageBox>
+#include <QMenu>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QScreen>
+#include <QScrollArea>
+#include <QScrollBar>
+#include <QStyleHints>
+#include <QVBoxLayout>
+#include <QWindow>
+#include <windows.h>
+#include <dwmapi.h>
+#include <algorithm>
+#include <utility>
 
-MainWindow::MainWindow(QWidget *parent)
-    : QMainWindow(parent) {
-    // 基本 UI 元件创建
-    QWidget *central = new QWidget(this);
-    setCentralWidget(central);
-    // 设置图标
-    setWindowIcon(QIcon(":/resources/favicon.png"));
-
-    outputCombo = new QComboBox(this);
-    inputList = new QListWidget(this);
-    inputList->setSelectionMode(QAbstractItemView::MultiSelection);
-
-    refreshBtn = new QPushButton("刷新", this);
-    startBtn = new QPushButton("开始", this);
-    stopBtn = new QPushButton("停止", this);
-    // 状态图标 + 文本
-    statusIcon = new QLabel(this);
-    statusIcon->setFixedSize(12, 12);
-
-    statusText = new QLabel("已就绪", this);
-    statusText->setStyleSheet("color:white; font-size:14px;");
-
-    // 创建初始圆点（蓝色）
-    QPixmap pix(12, 12);
+using ui::Button;
+namespace {
+QLabel* textLabel(const QString& text, int px, QFont::Weight weight = QFont::Normal) {
+    auto* label = new QLabel(text);
+    label->setTextFormat(Qt::PlainText);
+    label->setFont(ui::font(px, weight));
+    label->setAttribute(Qt::WA_TransparentForMouseEvents);
+    return label;
+}
+bool present(const ar::Snapshot& view, const ar::Id& id) {
+    return std::any_of(view.devices.begin(), view.devices.end(), [&](auto& dev) { return dev.id == id; });
+}
+QPixmap iconPixmap(const QString& name, QColor color, int size, qreal scale) {
+    QPixmap pix(qRound(size * scale), qRound(size * scale));
+    pix.setDevicePixelRatio(scale);
     pix.fill(Qt::transparent);
-    {
-        QPainter p(&pix);
-        p.setRenderHint(QPainter::Antialiasing);
-        p.setBrush(QColor("#00AAFF"));
-        p.setPen(Qt::NoPen);
-        p.drawEllipse(0, 0, 12, 12);
+    QPainter p(&pix);
+    p.setRenderHint(QPainter::Antialiasing);
+    ui::glyph(p, name, QRectF(0, 0, size, size), color);
+    return pix;
+}
+void color(QLabel* label, QColor c) {
+    QPalette pal = label->palette();
+    if (pal.color(QPalette::WindowText) == c) {
+        return;
     }
-    statusIcon->setPixmap(pix);
+    pal.setColor(QPalette::WindowText, c);
+    label->setPalette(pal);
+}
+} // namespace
 
-    // 组合状态控件
-    auto statusRow = new QWidget(this);
-    auto statusLayout = new QHBoxLayout(statusRow);
-    statusLayout->setContentsMargins(0, 0, 0, 0);
-    statusLayout->setSpacing(5);
-    statusLayout->addWidget(statusIcon);
-    statusLayout->addWidget(statusText);
-
-
-    // 缓冲长度控件
-    bufferSlider = new QSlider(Qt::Horizontal, this);
-    bufferSlider->setRange(25, 500); // 25..500 ms
-    bufferSlider->setValue(150); // 默认 150 ms
-    bufferLabel = new QLabel("缓冲长度: 150 ms", this);
-
-    connect(bufferSlider, &QSlider::valueChanged, this, [this](int value) {
-        bufferLabel->setText(QString("缓冲长度: %1 ms").arg(value));
+MainWindow::MainWindow(QString path, std::unique_ptr<ar::Router> router, bool tray)
+    : path_(std::move(path)), engine_(std::move(router)) {
+    setWindowTitle("AudioRepeater");
+    setWindowFlags(Qt::Window | Qt::FramelessWindowHint | Qt::WindowSystemMenuHint |
+                   Qt::WindowMinimizeButtonHint);
+    setMouseTracking(true);
+    prefs_.load(path_);
+    ui::applyTheme(prefs_.appearance);
+    setup();
+    if (tray) {
+        setupTray();
+    }
+    updateTheme();
+    resize(QSize(680, 650).boundedTo(screen()->availableGeometry().size() - QSize(24, 24)));
+    if (!prefs_.geometry.isEmpty() && restoreGeometry(prefs_.geometry)) {
+        initialSize_ = false;
+    }
+    connect(QGuiApplication::styleHints(), &QStyleHints::colorSchemeChanged, this, [this] {
+        if (prefs_.appearance == ui::ThemeMode::System) {
+            updateTheme();
+        }
     });
-
-    auto layout = new QVBoxLayout();
-
-    auto topRow = new QHBoxLayout();
-    topRow->addWidget(new QLabel("输出设备:"));
-    topRow->addWidget(outputCombo);
-    topRow->addWidget(refreshBtn);
-    layout->addLayout(topRow);
-
-    auto group = new QGroupBox("输入设备 (多选)");
-    auto gLayout = new QVBoxLayout();
-    gLayout->addWidget(inputList);
-    group->setLayout(gLayout);
-    layout->addWidget(group);
-
-    // 缓冲行
-    auto bufferRow = new QHBoxLayout();
-    bufferRow->addWidget(bufferLabel);
-    bufferRow->addWidget(bufferSlider);
-    layout->addLayout(bufferRow);
-
-    auto ctrlRow = new QHBoxLayout();
-    ctrlRow->addWidget(startBtn);
-    ctrlRow->addWidget(stopBtn);
-    ctrlRow->addStretch();
-    // 放到 ctrlRow 的最右侧
-    ctrlRow->addWidget(statusRow);
-    layout->addLayout(ctrlRow);
-
-    central->setLayout(layout);
-
-    // 连接信号
-    connect(refreshBtn, &QPushButton::clicked, this, &MainWindow::refreshDevices);
-    connect(inputList, &QListWidget::itemSelectionChanged, this, &MainWindow::onInputSelectionChanged);
-    connect(startBtn, &QPushButton::clicked, this, &MainWindow::onStartClicked);
-    connect(stopBtn, &QPushButton::clicked, this, &MainWindow::onStopClicked);
-
-    // 初始刷新
-    refreshDevices();
-    onInputSelectionChanged();
+    connect(&meter_, &QTimer::timeout, this, &MainWindow::updateMeter);
+    meter_.setInterval(60);
+    hiddenTimer_.setInterval(1500);
+    connect(&hiddenTimer_, &QTimer::timeout, this, [this] {
+        if (want_) {
+            updateView();
+        }
+    });
+    saveTimer_.setSingleShot(true);
+    saveTimer_.setInterval(450);
+    connect(&saveTimer_, &QTimer::timeout, this, [this] { persist(); });
+    if (!engine_) {
+        engine_ = std::make_unique<ar::AudioEngine>([this] {
+            QMetaObject::invokeMethod(
+                this,
+                [this] {
+                    if (!closing_) {
+                        sync();
+                    }
+                },
+                Qt::QueuedConnection);
+        });
+    }
+    sync();
 }
-
 MainWindow::~MainWindow() {
-    // 确保停止后端
-    engine.stopCopy();
+    closing_ = true;
+    if (tray_) {
+        tray_->hide();
+    }
+    source_->closeMenu();
+    engine_.reset();
 }
-
-void MainWindow::refreshDevices() const {
-    outputCombo->clear();
-    inputList->clear();
-
-    auto devices = engine.listDeviceNames();
-
-    // 把 loopback-capable 的 render 设备作为“输入来源”供多选（A/B）
-    for (const auto &d: devices.loopbackSources) {
-        inputList->addItem(QString::fromWCharArray(d.c_str()));
+void MainWindow::setup() {
+    setMinimumSize(QSize(500, 430).boundedTo(screen()->availableGeometry().size() - QSize(16, 16)));
+    auto* main = new QVBoxLayout(this);
+    main->setSpacing(0);
+    main->setContentsMargins(1, 1, 1, 1);
+    const bool compactScreen = screen()->availableGeometry().height() < 485;
+    const int inset = screen()->availableGeometry().width() < 500 ? 14 : 26;
+    auto* title = new QHBoxLayout;
+    title->setContentsMargins(inset, compactScreen ? 5 : 9, 12, compactScreen ? 5 : 9);
+    title->setSpacing(4);
+    brandIcon_ = textLabel("", 14);
+    brandIcon_->setFixedSize(27, 27);
+    title->addWidget(brandIcon_);
+    title->addSpacing(5);
+    auto* brand = textLabel("AudioRepeater", 17, QFont::DemiBold);
+    auto family = brand->font();
+    family.setFamilies({"Segoe UI Variable Text", "Segoe UI"});
+    brand->setFont(family);
+    title->addWidget(brand);
+    title->addStretch();
+    auto* options = new Button("设置与诊断", "settings", "", Button::Tool);
+    options->setObjectName("openSettings");
+    title->addWidget(options);
+    auto* separator = new QFrame;
+    separator->setObjectName("divider");
+    separator->setFixedSize(1, 14);
+    title->addSpacing(3);
+    title->addWidget(separator);
+    title->addSpacing(3);
+    auto* minimizeBtn = new Button("最小化", "mini", "", Button::Tool);
+    auto* exitBtn = new Button("停止并退出", "dismiss", "", Button::Close);
+    minimizeBtn->setObjectName("minimize");
+    exitBtn->setObjectName("close");
+    title->addWidget(minimizeBtn);
+    title->addWidget(exitBtn);
+    main->addLayout(title);
+    auto* body = new QVBoxLayout;
+    body->setContentsMargins(inset, compactScreen ? 6 : 15, inset, compactScreen ? 10 : 21);
+    body->setSpacing(0);
+    auto* from = new QHBoxLayout;
+    from->addWidget(textLabel("声音来源", 16, QFont::DemiBold));
+    from->addStretch();
+    notice_ = textLabel("", 13);
+    notice_->setObjectName("notice");
+    from->addWidget(notice_);
+    body->addLayout(from);
+    body->addSpacing(compactScreen ? 6 : 12);
+    source_ = new ui::SourceButton(this);
+    if (compactScreen) {
+        source_->setFixedHeight(70);
     }
-
-    // 输出候选（先全部加入，后续会根据选中情况过滤）
-    for (const auto &d: devices.outputs) {
-        outputCombo->addItem(QString::fromWCharArray(d.c_str()));
-    }
-
-    // 保证初始时进行一次过滤
-    onInputSelectionChanged();
+    body->addWidget(source_);
+    body->addSpacing(compactScreen ? 6 : 18);
+    auto* to = new QHBoxLayout;
+    to->setSpacing(10);
+    to->addWidget(textLabel("输出设备", 16, QFont::DemiBold));
+    count_ = textLabel("", 13);
+    count_->setObjectName("count");
+    to->addWidget(count_);
+    to->addStretch();
+    refresh_ = new Button("刷新设备", "refresh", "刷新设备", Button::Link);
+    refresh_->setObjectName("refresh");
+    to->addWidget(refresh_);
+    body->addLayout(to);
+    body->addSpacing(compactScreen ? 5 : 9);
+    auto* border = new QFrame;
+    border->setObjectName("outputs");
+    auto* holder = new QVBoxLayout(border);
+    holder->setContentsMargins(1, 1, 1, 1);
+    scroll_ = new QScrollArea;
+    scroll_->setObjectName("deviceScroll");
+    scroll_->setFrameShape(QFrame::NoFrame);
+    scroll_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    scroll_->setWidgetResizable(true);
+    scroll_->setSizeAdjustPolicy(QAbstractScrollArea::AdjustIgnored);
+    scroll_->setMinimumHeight(54);
+    holder->addWidget(scroll_);
+    source_->onExpansion = [border](qreal progress) {
+        if (progress > 0 && !ui::theme().contrast) {
+            auto* fade = qobject_cast<QGraphicsOpacityEffect*>(border->graphicsEffect());
+            if (!fade) {
+                fade = new QGraphicsOpacityEffect(border);
+                border->setGraphicsEffect(fade);
+            }
+            fade->setOpacity(1.0 - .5 * progress);
+        } else {
+            border->setGraphicsEffect(nullptr);
+        }
+    };
+    body->addWidget(border, 1);
+    main->addLayout(body, 1);
+    footer_ = new QWidget;
+    footer_->setObjectName("footer");
+    auto* bottom = new QHBoxLayout(footer_);
+    bottom->setContentsMargins(inset, compactScreen ? 10 : 17, inset, compactScreen ? 10 : 17);
+    auto* left = new QVBoxLayout;
+    left->setSpacing(3);
+    auto* row = new QHBoxLayout;
+    row->setSpacing(8);
+    symbol_ = textLabel("", 14);
+    symbol_->setFixedSize(19, 19);
+    status_ = textLabel("正在查找播放设备", 15, QFont::DemiBold);
+    status_->setObjectName("status");
+    status_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    row->addWidget(symbol_);
+    row->addWidget(status_, 1);
+    left->addLayout(row);
+    caption_ = textLabel("", 13);
+    caption_->setObjectName("caption");
+    caption_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    left->addWidget(caption_);
+    bottom->addLayout(left, 1);
+    toggle_ = new Button("开始转发", "play", "开始转发", Button::Primary);
+    toggle_->setObjectName("toggle");
+    bottom->addWidget(toggle_);
+    main->addWidget(footer_);
+    connect(toggle_, &Button::clicked, this, &MainWindow::toggleSession);
+    connect(options, &Button::clicked, this, &MainWindow::settings);
+    connect(exitBtn, &Button::clicked, this, &QWidget::close);
+    connect(minimizeBtn, &Button::clicked, this, &MainWindow::minimize);
+    connect(refresh_, &Button::clicked, this, [this] {
+        engine_->refresh();
+        refresh_->setText("已刷新");
+        QTimer::singleShot(900, this, [this] { refresh_->setText("刷新设备"); });
+    });
+    source_->onChoose = [this](const ar::Id& id) { chooseSource(id); };
 }
-
-void MainWindow::onInputSelectionChanged() const {
-    // 收集已选中的来源名称（QString）
-    QSet<QString> selectedNames;
-    for (auto *it: inputList->selectedItems()) {
-        selectedNames.insert(it->text());
+void MainWindow::setupTray() {
+    if (!QSystemTrayIcon::isSystemTrayAvailable()) {
+        return;
     }
-
-    // 重新构建输出下拉：从 engine 列表中加入 outputs，但跳过已选的来源
-    outputCombo->clear();
-    auto devices = engine.listDeviceNames();
-    for (const auto &d: devices.outputs) {
-        QString name = QString::fromWCharArray(d.c_str());
-        if (!selectedNames.contains(name)) {
-            outputCombo->addItem(name);
+    tray_ = new QSystemTrayIcon(this);
+    tray_->setToolTip("AudioRepeater");
+    auto* menu = new QMenu(this);
+    auto* show = menu->addAction("显示主窗口", this, &MainWindow::restoreWindow);
+    menu->setDefaultAction(show);
+    trayToggle_ = menu->addAction("开始转发", this, &MainWindow::toggleSession);
+    menu->addSeparator();
+    menu->addAction("停止并退出", this, &QWidget::close);
+    tray_->setContextMenu(menu);
+    connect(tray_, &QSystemTrayIcon::activated, this, [this](auto why) {
+        if (why == QSystemTrayIcon::Trigger || why == QSystemTrayIcon::DoubleClick) {
+            restoreWindow();
+        }
+    });
+}
+void MainWindow::updateTheme() {
+    ui::applyTheme(prefs_.appearance);
+    const auto& t = ui::theme();
+    setWindowIcon(ui::appIcon());
+    if (tray_) {
+        tray_->setIcon(windowIcon());
+    }
+    brandIcon_->setPixmap(windowIcon().pixmap({27, 27}, devicePixelRatioF()));
+    setStyleSheet(
+        QString("QFrame#outputs { border:1px solid %1; border-radius:12px; }"
+                "QFrame#divider {background:%1;} QScrollArea#deviceScroll { background: transparent; }"
+                "QWidget#footer { background:%2; border-top:1px solid %1; }")
+            .arg(t.line.name(), t.soft.name()));
+    for (auto* l : {notice_, count_, caption_}) {
+        color(l, t.sub);
+    }
+    symbol_->setProperty("type", QVariant());
+    QPalette p = scroll_->viewport()->palette();
+    p.setColor(QPalette::Window, t.window);
+    scroll_->viewport()->setPalette(p);
+    if (engine_) {
+        updateView();
+    }
+    update();
+}
+void MainWindow::persist() {
+    if (!isMinimized() && !isMaximized()) {
+        prefs_.geometry = saveGeometry();
+    }
+    if (!prefs_.save(path_)) {
+        caption_->setText("设置未保存，请检查本地目录权限");
+    }
+}
+void MainWindow::sync() {
+    auto current = engine_->snapshot();
+    const bool deviceChange = !rowBody_ || view_.devices != current.devices || view_.listed != current.listed;
+    view_ = std::move(current);
+    if (deviceChange) {
+        prefs_.remember(view_.devices);
+        rebuild();
+        if (view_.listed && initialSize_) {
+            const int h = std::clamp(352 + static_cast<int>(rows_.size()) * 75, 472, 730);
+            const auto bounds = screen()->availableGeometry().adjusted(8, 8, -8, -8);
+            resize(QSize(680, h).boundedTo(bounds.size()));
+            auto pos = frameGeometry().topLeft();
+            pos.setX(std::clamp(pos.x(), bounds.left(), std::max(bounds.left(), bounds.right() + 1 - width())));
+            pos.setY(std::clamp(pos.y(), bounds.top(), std::max(bounds.top(), bounds.bottom() + 1 - height())));
+            move(pos);
+            initialSize_ = false;
         }
     }
-
-    // 如果没有可用输出，禁用开始按钮
-    if (outputCombo->count() == 0) {
-        startBtn->setEnabled(false);
-        setStatus("#FFFFFF", "无可用输出（可能被选为来源）");
+    updateView();
+}
+void MainWindow::rebuild() {
+    int previous = scroll_->verticalScrollBar()->value();
+    const auto entries = prefs_.entries(view_.devices);
+    source_->setDevices(entries, prefs_.source);
+    rows_.clear();
+    if (auto* old = scroll_->takeWidget()) {
+        old->hide();
+        old->deleteLater();
+    }
+    rowBody_ = new QWidget;
+    rowBody_->setAutoFillBackground(false);
+    auto* stack = new QVBoxLayout(rowBody_);
+    stack->setSpacing(0);
+    stack->setContentsMargins(0, 0, 0, 0);
+    for (auto& d : entries) {
+        const auto id = d.id;
+        if (id == prefs_.source) {
+            continue;
+        }
+        if (!rows_.empty()) {
+            auto* line = new QFrame;
+            line->setObjectName("divider");
+            line->setFixedHeight(1);
+            stack->addWidget(line);
+        }
+        auto* row = new ui::OutputRow(d, rowBody_);
+        rows_[id] = row;
+        stack->addWidget(row);
+        connect(row, &QCheckBox::clicked, this, [this, id](bool checked) { toggleOutput(id, checked); });
+        row->onLevel = [this, id](int v) { setVolume(id, v); };
+        row->onMute = [this, id] {
+            auto& saved = prefs_.devices.at(id);
+            setVolume(id, saved.volume ? 0 : saved.previous);
+        };
+        row->onRetry = [this, id] {
+            if (want_) {
+                engine_->retry(id);
+            } else {
+                engine_->refresh();
+            }
+        };
+    }
+    if (rows_.empty()) {
+        auto* empty = textLabel(!view_.listed           ? "正在查找播放设备…"
+                                : view_.devices.empty() ? "连接播放设备后，点击「刷新设备」"
+                                                        : "再连接一台耳机、音箱或采集卡即可转发",
+                                14);
+        empty->setAlignment(Qt::AlignCenter);
+        empty->setWordWrap(true);
+        color(empty, ui::theme().sub);
+        stack->addWidget(empty, 1);
     } else {
-        startBtn->setEnabled(true);
+        stack->addStretch();
+    }
+    rowBody_->setMinimumHeight(std::max(0, int(rows_.size()) * 75 - 1));
+    scroll_->setWidget(rowBody_);
+    rowBody_->setAutoFillBackground(false);
+    scroll_->verticalScrollBar()->setValue(previous);
+}
+
+void MainWindow::updateView() {
+    const auto& colors = ui::theme();
+    const auto now = ar::monotonicNow();
+    const bool matching = view_.generation == generation_;
+    const bool haveSource = present(view_, prefs_.source);
+    const auto& src = view_.source;
+    const bool signal =
+        matching && src.live() && src.stats && src.stats->lastSignal.load() > now - 600 * ar::ms;
+    int n = 0, ready = 0, live = 0, failed = 0, streaming = 0, muted = 0;
+    for (auto& [id, row] : rows_) {
+        auto& device = prefs_.devices.at(id);
+        const bool selected = device.checked;
+        QString message = row->entry.detail;
+        bool warning = !row->entry.available, active = false;
+        if (selected) {
+            ++n;
+            if (!warning) {
+                ++ready;
+            }
+        }
+        if (warning) {
+            message = want_ && selected ? "等待重新连接" : "已断开";
+        } else if (selected && want_) {
+            auto found = view_.outputs.find(id);
+            if (view_.suspended) {
+                message = "已暂停";
+            } else if (!haveSource || src.failure) {
+                message = "等待来源";
+            } else if (!matching || found == view_.outputs.end()) {
+                message = "正在连接…";
+            } else {
+                const auto& route = found->second;
+                if (route.failure) {
+                    message = ui::errorText(route.failure);
+                    warning = true;
+                    ++failed;
+                } else if (route.live() && src.live()) {
+                    ++live;
+                    const bool submitted = route.stats && route.stats->lastSubmit.load() > now - 600 * ar::ms;
+                    if (!device.volume) {
+                        ++muted;
+                    } else if (submitted && signal) {
+                        ++streaming;
+                        active = true;
+                    }
+                    message = !device.volume ? "已静音"
+                              : !signal      ? "等待声音"
+                              : !submitted   ? "正在准备"
+                                             : "转发中";
+                    message += "  ·  " + ui::rate(route.format.rate);
+                } else {
+                    message = "正在连接…";
+                }
+            }
+        }
+        row->updateState(selected, device.volume, message, active, warning);
+    }
+    if (live) {
+        everConnected_ = true;
+    }
+    count_->setText(QString("已选 %1 台").arg(n));
+    source_->setEnabled(!want_ && !view_.devices.empty());
+    source_->setCursor(source_->isEnabled() ? Qt::PointingHandCursor : Qt::ArrowCursor);
+    notice_->setText(!view_.listed           ? ""
+                     : want_                 ? (!haveSource ? "等待原设备重新连接" : "停止后可切换来源")
+                     : view_.devices.empty() ? ""
+                                             : "会转发此设备上所有应用的声音");
+    QString title, detail, icon = "info";
+    bool warn = false;
+    if (view_.directoryError) {
+        title = "无法获取设备";
+        detail = ui::errorText(view_.directoryError);
+        warn = true;
+    } else if (!view_.listed) {
+        title = "正在查找播放设备";
+    } else if (view_.suspended) {
+        title = "已暂停";
+        detail = "唤醒后检查设备";
+    } else if (!haveSource) {
+        title = view_.devices.empty() ? "未找到可用设备" : want_ ? "等待来源设备" : "来源设备已断开";
+        detail = want_ ? "原设备重连后恢复" : "请连接或重新选择播放设备";
+        warn = true;
+    } else if (!ready) {
+        title = want_ ? "等待输出设备" : n ? "已选设备不在线" : "请选择输出设备";
+        detail = want_ ? "原设备重连后恢复，也可勾选其他设备" : "可同时选择多台设备";
+        warn = n && !ready;
+    } else if (!want_) {
+        icon = "ok";
+        title = "已就绪";
+        detail = "来源设备仍会正常播放";
+    } else if (matching && src.failure) {
+        title = "来源启动失败";
+        detail = ui::errorText(src.failure) + "，可刷新重试";
+        warn = true;
+    } else if (!live && failed == ready) {
+        title = "输出启动失败";
+        detail = "请检查设备或点击对应的重试按钮";
+        warn = true;
+    } else if (!matching || !live) {
+        title = "正在连接…";
+        detail = "正在准备音频设备";
+    } else if (live == n && muted == live) {
+        title = "所有输出已静音";
+        detail = "点击设备旁的音量图标恢复声音";
+    } else if (live < n || (streaming && streaming < n)) {
+        title =
+            QString(streaming ? "正在转发 %1 / %2" : "已连接 %1 / %2").arg(streaming ? streaming : live).arg(n);
+        detail = failed || ready < n ? "部分输出不可用，其他设备保持连接"
+                 : muted             ? QString("%1 台设备已静音").arg(muted)
+                                     : "其余设备正在连接";
+        warn = failed || ready < n;
+    } else if (!signal || !streaming) {
+        title = signal ? "正在准备声音" : "等待声音";
+        detail = signal ? "音频客户端已启动" : "来源开始播放后自动转发";
+    } else {
+        icon = "pulse";
+        title = QString("正在转发到 %1 台设备").arg(streaming);
+        detail = QString(activeMode_ == ar::LatencyMode::Automatic ? "自动低延迟" : "稳定优先") +
+                 " · 来源设备正常播放";
+    }
+    const auto action = want_ ? (!everConnected_ && !warn ? "取消启动" : "停止转发") : "开始转发";
+    toggle_->setSymbol(want_ ? "stop" : "play");
+    toggle_->setText(action);
+    toggle_->setAccessibleName(action);
+    toggle_->setEnabled(want_ || (!view_.suspended && haveSource && ready > 0 && !view_.directoryError));
+    toggle_->setCursor(toggle_->isEnabled() ? Qt::PointingHandCursor : Qt::ArrowCursor);
+    status_->setText(title);
+    status_->setToolTip(title);
+    caption_->setText(detail);
+    caption_->setToolTip(detail);
+    auto key = icon + QString::number(warn);
+    if (symbol_->property("type").toString() != key) {
+        symbol_->setProperty("type", key);
+        symbol_->setPixmap(iconPixmap(icon, warn ? colors.warning : colors.positive, 19, devicePixelRatioF()));
+    }
+    if (tray_) {
+        if (trayToggle_->text() != action) {
+            trayToggle_->setText(action);
+        }
+        trayToggle_->setEnabled(toggle_->isEnabled());
+        const auto tip = "AudioRepeater · " + title;
+        if (tip != tray_->toolTip()) {
+            tray_->setToolTip(tip);
+        }
+    }
+    if (want_ && isVisible() && !isMinimized()) {
+        if (!meter_.isActive()) {
+            meter_.start();
+        }
+        hiddenTimer_.stop();
+    } else {
+        meter_.stop();
+        if (want_ && tray_ && !hiddenTimer_.isActive()) {
+            hiddenTimer_.start();
+        }
+        if (!want_) {
+            hiddenTimer_.stop();
+            source_->setLevel(0);
+        }
+    }
+}
+void MainWindow::updateMeter() {
+    auto now = ar::monotonicNow();
+    const auto& cap = view_.source;
+    float value = 0;
+    if (want_ && view_.generation == generation_ && cap.live() && cap.stats &&
+        cap.stats->lastPacket.load() > now - 200 * ar::ms) {
+        value = cap.stats->peak.load();
+    }
+    source_->setLevel(value);
+    if (now - lastRefresh_ > 250 * ar::ms) {
+        lastRefresh_ = now;
+        updateView();
     }
 }
 
-void MainWindow::onStartClicked() {
-    QList<QListWidgetItem *> items = inputList->selectedItems();
-    if (items.isEmpty()) {
-        QMessageBox::warning(this, "提示", "请至少选择一个输入设备");
+void MainWindow::chooseSource(const ar::Id& id) {
+    if (want_ || !present(view_, id) || prefs_.source == id) {
         return;
     }
-    if (outputCombo->currentIndex() < 0) {
-        QMessageBox::warning(this, "提示", "请选择输出设备");
+    prefs_.source = id;
+    prefs_.devices[id].checked = false;
+    rebuild();
+    updateView();
+    saveTimer_.start();
+}
+void MainWindow::toggleOutput(const ar::Id& id, bool selected) {
+    if (id == prefs_.source || !prefs_.devices.contains(id)) {
         return;
     }
-
-    std::vector<std::wstring> sources;
-    for (auto item: items) {
-        sources.push_back(item->text().toStdWString());
+    prefs_.devices[id].checked = selected;
+    if (want_) {
+        apply();
     }
-    std::wstring outName = outputCombo->currentText().toStdWString();
-
-    DWORD bufferMs = static_cast<DWORD>(bufferSlider->value());
-
-    // 禁用 start 按钮以避免重复启动
-    startBtn->setEnabled(false);
-
-    if (engine.startCopy(sources, outName, bufferMs)) {
-        setStatus("#28FF28", "运行中");
-        bufferSlider->setEnabled(false);   // ← 禁用滑块
-        bufferLabel->setEnabled(false);    // ← 标签也禁用（变灰）
+    if (!present(view_, id)) {
+        rebuild();
+    }
+    updateView();
+    saveTimer_.start();
+}
+void MainWindow::setVolume(const ar::Id& id, int volume) {
+    auto& d = prefs_.devices.at(id);
+    d.volume = std::clamp(volume, 0, 100);
+    if (d.volume) {
+        d.previous = d.volume;
+    }
+    if (want_) {
+        apply();
+    }
+    updateView();
+    saveTimer_.start();
+}
+void MainWindow::apply() {
+    auto p = prefs_.plan(generation_, activeMode_);
+    if (!p.enabled()) {
+        stop();
+        return;
+    }
+    engine_->apply(std::move(p));
+}
+void MainWindow::toggleSession() {
+    if (!toggle_->isEnabled()) {
+        return;
+    }
+    if (want_) {
+        stop();
+        return;
+    }
+    ++generation_;
+    activeMode_ = prefs_.mode;
+    want_ = true;
+    everConnected_ = false;
+    source_->closeMenu();
+    apply();
+    updateView();
+    saveTimer_.start();
+}
+void MainWindow::stop() {
+    if (!want_) {
+        return;
+    }
+    want_ = false;
+    everConnected_ = false;
+    ar::Plan stopped;
+    stopped.generation = ++generation_;
+    engine_->apply(std::move(stopped));
+    updateView();
+}
+void MainWindow::settings() {
+    if (ui::settingsDialog(this, prefs_, *engine_)) {
+        updateTheme();
+        persist();
+    }
+}
+void MainWindow::minimize() {
+    if (tray_ && QSystemTrayIcon::isSystemTrayAvailable()) {
+        tray_->show();
+        hide();
     } else {
-        setStatus("#FF0000", "启动失败");
-
-        startBtn->setEnabled(true);
+        showMinimized();
     }
 }
-
-void MainWindow::onStopClicked() {
-    engine.stopCopy();
-    setStatus("#FFDC35", "已停止");
-
-    startBtn->setEnabled(true);
-    bufferSlider->setEnabled(true);   // ← 禁用滑块
-    bufferLabel->setEnabled(true);    // ← 标签也禁用（变灰）
-}
-
-void MainWindow::setStatus(const QString &color, const QString &text) const {
-    QPixmap pix(12, 12);
-    pix.fill(Qt::transparent);
-    {
-        QPainter p(&pix);
-        p.setRenderHint(QPainter::Antialiasing);
-        p.setBrush(QColor(color));
-        p.setPen(Qt::NoPen);
-        p.drawEllipse(0, 0, 12, 12);
+void MainWindow::restoreWindow() {
+    showNormal();
+    raise();
+    activateWindow();
+    if (tray_) {
+        tray_->hide();
     }
-
-    statusIcon->setPixmap(pix);
-    statusText->setText(text);
+}
+void MainWindow::closeEvent(QCloseEvent* e) {
+    closing_ = true;
+    meter_.stop();
+    saveTimer_.stop();
+    hiddenTimer_.stop();
+    if (tray_) {
+        tray_->hide();
+    }
+    source_->closeMenu();
+    stop();
+    persist();
+    QWidget::closeEvent(e);
+    if (QApplication::quitOnLastWindowClosed()) {
+        QApplication::quit();
+    }
+}
+void MainWindow::hideEvent(QHideEvent* e) {
+    QWidget::hideEvent(e);
+    source_->closeMenu();
+    meter_.stop();
+    if (want_ && tray_ && !closing_) {
+        hiddenTimer_.start();
+    }
+}
+void MainWindow::showEvent(QShowEvent* e) {
+    QWidget::showEvent(e);
+    if (QGuiApplication::platformName() == "windows") {
+        const DWORD rounded = 2;
+        DwmSetWindowAttribute(reinterpret_cast<HWND>(winId()), 33, &rounded, sizeof(rounded));
+    }
+    if (engine_) {
+        updateView();
+    }
+}
+void MainWindow::changeEvent(QEvent* e) {
+    QWidget::changeEvent(e);
+    if (e->type() == QEvent::WindowStateChange && source_ && engine_) {
+        updateView();
+    }
+}
+void MainWindow::paintEvent(QPaintEvent*) {
+    QPainter p(this);
+    const auto& t = ui::theme();
+    p.fillRect(rect(), t.window);
+    p.setPen(t.line);
+    p.drawRect(rect().adjusted(0, 0, -1, -1));
+}
+Qt::Edges MainWindow::edgesAt(QPoint pos) const {
+    Qt::Edges edges;
+    if (pos.x() < 6) {
+        edges |= Qt::LeftEdge;
+    }
+    if (pos.y() < 6) {
+        edges |= Qt::TopEdge;
+    }
+    if (pos.x() >= width() - 6) {
+        edges |= Qt::RightEdge;
+    }
+    if (pos.y() >= height() - 6) {
+        edges |= Qt::BottomEdge;
+    }
+    return edges;
+}
+void MainWindow::mouseMoveEvent(QMouseEvent* e) {
+    const auto edges = edgesAt(e->position().toPoint());
+    auto cursor = Qt::ArrowCursor;
+    if (edges == (Qt::LeftEdge | Qt::TopEdge) || edges == (Qt::RightEdge | Qt::BottomEdge)) {
+        cursor = Qt::SizeFDiagCursor;
+    } else if (edges == (Qt::LeftEdge | Qt::BottomEdge) || edges == (Qt::RightEdge | Qt::TopEdge)) {
+        cursor = Qt::SizeBDiagCursor;
+    } else if (edges & (Qt::LeftEdge | Qt::RightEdge)) {
+        cursor = Qt::SizeHorCursor;
+    } else if (edges) {
+        cursor = Qt::SizeVerCursor;
+    }
+    setCursor(cursor);
+    QWidget::mouseMoveEvent(e);
+}
+void MainWindow::mousePressEvent(QMouseEvent* e) {
+    if (e->button() == Qt::LeftButton && windowHandle()) {
+        const auto edge = edgesAt(e->position().toPoint());
+        if (edge && windowHandle()->startSystemResize(edge)) {
+            return;
+        }
+        if (e->position().y() < 52 && windowHandle()->startSystemMove()) {
+            return;
+        }
+    }
+    QWidget::mousePressEvent(e);
+}
+bool MainWindow::nativeEvent(const QByteArray& type, void* message, qintptr* result) {
+    if (type == "windows_generic_MSG" && engine_) {
+        auto* msg = static_cast<MSG*>(message);
+        static const auto restoreMessage = RegisterWindowMessageW(L"AudioRepeater.Show.v2");
+        if (restoreMessage && msg->message == restoreMessage) {
+            QTimer::singleShot(0, this, &MainWindow::restoreWindow);
+            *result = 0;
+            return true;
+        }
+        if (msg->message == WM_POWERBROADCAST) {
+            if (msg->wParam == PBT_APMSUSPEND) {
+                engine_->suspend(true);
+            }
+            if (msg->wParam == PBT_APMRESUMEAUTOMATIC || msg->wParam == PBT_APMRESUMESUSPEND) {
+                engine_->suspend(false);
+            }
+        }
+        if (msg->message == WM_SETTINGCHANGE && msg->wParam == SPI_SETHIGHCONTRAST) {
+            QTimer::singleShot(0, this, [this] { updateTheme(); });
+        }
+    }
+    return QWidget::nativeEvent(type, message, result);
 }

@@ -1,0 +1,32 @@
+AudioRepeater for Windows
+
+This build uses unmodified, dynamically linked libraries. The files in this
+directory contain the license terms for the corresponding components.
+No restriction on replacing these libraries with compatible versions or
+debugging such replacements is imposed by this package.
+
+The matching upstream source archives for the LGPL libraries are provided
+separately with this release in AudioRepeater_2.0.1_dependency-sources.zip.
+https://github.com/sansenhoshi/AudioRepeater/releases/tag/v2.0.1
+Additional notices are in THIRD-PARTY-NOTICES.txt.
+
+Qt 6.11.1 / Qt Base, Qt SVG and Qt Translations
+Copyright The Qt Company Ltd. and other contributors.
+Qt Core, Gui, Widgets, Svg, the Windows platform plugin and the Qt Base
+Chinese translation are used under the GNU LGPL v3, incorporating GPL v3.
+See LGPL-3.0.txt and GPL-3.0.txt.
+Qt sources and third-party notices for the verified toolchain are at
+https://download.qt.io/archive/qt/6.11/6.11.1/submodules/
+https://doc.qt.io/qt-6.11/licenses-used-in-qt.html
+
+FFmpeg 7.1.3 / libavutil and libswresample
+Copyright the FFmpeg developers. Built as shared libraries, LGPL 2.1 or later.
+See LGPL-2.1.txt. No FFmpeg command line executable, encoders or decoders
+are needed for the audio path. Library sources for the verified Qt build:
+https://ffmpeg.org/releases/ffmpeg-7.1.3.tar.xz
+https://doc.qt.io/qt-6.11/qtmultimedia-attribution-ffmpeg.html
+
+Microsoft Visual C++ Runtime
+Copyright Microsoft Corporation. The runtime DLLs are redistributed under
+the applicable Microsoft Visual Studio license terms.
+https://learn.microsoft.com/cpp/windows/redistributing-visual-cpp-files

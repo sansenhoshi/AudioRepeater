@@ -1,0 +1,12 @@
+BasedOnStyle: LLVM
+IndentWidth: 4
+ColumnLimit: 112
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+AllowShortFunctionsOnASingleLine: InlineOnly
+PointerAlignment: Left
+ReferenceAlignment: Pointer
+AccessModifierOffset: -4
+NamespaceIndentation: None
+SortIncludes: Never
+InsertBraces: true
